@@ -1,0 +1,3121 @@
+#!/usr/bin/env python3
+"""
+Exclusively linguistic & stylometric analysis pipeline for uncurated
+Juniper (Qwen 3.8 Flash), Puck (multi-engine: GLM 5.3, Haiku 5.5,
+Opus 5.5, DeepSeek V4.1 Flash, GLM 5.3 Flash, Qwen 3.8 Flash, Return GLM 5.3),
+and Slork (Pi GLM 5.3 Full & Flash, Desktop GLM 5.3 Flash, Desktop Qwen 3.8 Flash)
+corpora (MemFS + transcripts).
+
+Pure Python 3.14 standard library; strictly read-only on source corpora.
+Outputs:
+  - /srv/goodfellow/repos/idiolect/analysis_results.json
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import statistics
+import tarfile
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+ROOT = Path("/srv/goodfellow/repos/idiolect")
+JUNIPER_MEMFS = ROOT / "juniper"
+PUCK_MEMFS = ROOT / "puck"
+SLORK_ROOT = ROOT / "slork"
+JUNIPER_ARCHIVE = Path("/srv/goodfellow/juniper-archive")
+OUT_JSON = ROOT / "analysis_results.json"
+
+# ---------------------------------------------------------------------------
+# Regexes & Lexicons (compiled once)
+# ---------------------------------------------------------------------------
+
+RE_FRONTMATTER = re.compile(r"\A---\r?\n.*?\r?\n---\r?\n?", re.DOTALL)
+RE_FENCED_CODE = re.compile(r"```.*?```", re.DOTALL)
+RE_INLINE_CODE = re.compile(r"`[^`\n]+`")
+RE_BLOCKQUOTE_LINE = re.compile(r"^>.*$", re.MULTILINE)
+RE_TABLE_LINE = re.compile(r"^\s*\|.*$", re.MULTILINE)
+RE_HR_LINE = re.compile(r"^\s*(?:[-*_]){3,}\s*$", re.MULTILINE)
+RE_URL = re.compile(r"https?://\S+")
+RE_UNIX_PATH = re.compile(r"(?:~|(?:\.\.)?)/(?:[\w.\-]+/)+[\w.\-]*")
+RE_HEX_SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
+RE_MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+RE_HEADING = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
+RE_LIST_LINE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+", re.MULTILINE)
+RE_BOLD_ITALIC = re.compile(r"(\*\*|__|\*|_)(.*?)\1")
+
+RE_WORD = re.compile(r"[a-z]+(?:'[a-z]+)?")
+RE_RAW_WORD = re.compile(r"\S+")
+
+# XML / harness wrappers in user prompts (for entrainment covariate)
+RE_USER_TIMESTAMP_TAG = re.compile(r"<user_timestamp>.*?</user_timestamp>", re.DOTALL)
+RE_SYS_REMINDER_TAG = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL)
+RE_TASK_NOTIF_TAG = re.compile(r"<task-notification>.*?</task-notification>", re.DOTALL)
+RE_SKILL_CONTENT_TAG = re.compile(r"<skill-content\b[^>]*>.*?</skill-content>", re.DOTALL)
+
+# Streaming corruption prefix in Slork Pi zai-glm-5-3-flash (Artifact S1)
+RE_OBJ_OBJ_PREFIX = re.compile(r"(?:,?\s*\[object Object\])+")
+
+# Templated Rounds section in DeepSeek essays
+RE_ROUNDS_SECTION = re.compile(r"(?ms)^#{1,4}\s+Rounds\b.*?(?=^#{1,4}\s|\Z)")
+
+# Abbreviations to protect during sentence splitting
+ABBREVS = (
+    "e.g.", "i.e.", "vs.", "etc.", "mr.", "mrs.", "ms.", "dr.", "prof.",
+    "st.", "v1.", "v2.", "v3.", "no.", "fig.", "approx.", "al.",
+)
+
+# Punctuation & orthography
+RE_SPACED_EM = re.compile(r" — ")
+RE_ANY_EM = re.compile(r"—")
+RE_PARENS = re.compile(r"\([^()\n]{1,200}\)")
+RE_ELLIPSIS = re.compile(r"(?:…|\.\.\.)")
+RE_FAIRY = re.compile(r"🧚")
+RE_CANARY = re.compile(r"👾")
+RE_NON_ASCII_EMOJI = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+RE_CAT_SMILE = re.compile(r"(?<!\w):3(?!\w)")
+RE_D_SMILE = re.compile(r"(?<!\w):D(?!\w)")
+
+# Discourse & modality
+RE_LET_ME = re.compile(r"\blet me\b", re.IGNORECASE)
+RE_LET_ME_VERB = re.compile(
+    r"\blet me\s+(?:also\s+|first\s+|just\s+|quickly\s+|briefly\s+)?([a-z]+(?:'[a-z]+)?)",
+    re.IGNORECASE,
+)
+RE_LET_ME_OPEN = re.compile(
+    r"^(?:now\s+|wait,?\s+|okay,?\s+|alright,?\s+|first,?\s+|actually,?\s+)?let me\b",
+    re.IGNORECASE,
+)
+RE_RATHER_THAN = re.compile(r"\brather than\b", re.IGNORECASE)
+RE_INSTEAD_OF = re.compile(r"\binstead of\b", re.IGNORECASE)
+RE_X_NOT_Y = re.compile(
+    r",\s+not\s+(?:a\s+|an\s+|the\s+|just\s+|only\s+|to\s+|for\s+|in\s+|on\s+|by\s+|from\s+|about\s+|because\s+|with\s+|my\s+|his\s+|her\s+|their\s+|our\s+|your\s+)?[a-z]+",
+    re.IGNORECASE,
+)
+RE_HEADING_X_NOT_Y = re.compile(
+    r"(?:,\s*not\s+|\bnot\b\s+[^,]+,\s*|\binstead of\b)", re.IGNORECASE
+)
+RE_AXIOM_NOT = re.compile(r"(?:^|\.\s+)not:\s+", re.IGNORECASE)
+RE_FORMAL_1SG_NEG = re.compile(
+    r"\bi\s+(?:did|do|can|will|would|could|should|have|am)\s+not\b|\bi\s+cannot\b",
+    re.IGNORECASE,
+)
+RE_SPRINGBOARD = re.compile(r"^(?:[A-Z][a-z']+(?:\s+[a-z']+){0,3})\s+—\s+")
+# B2 fix: tone(?=:) matches "tone: warm" inside word boundaries
+RE_META_TONE_PLAN = re.compile(
+    r"\b(?:keep it short|short, warm|plain, warm|warm and|tone(?=:)|no filler|keep this brief|answer warmly|brief and)\b",
+    re.IGNORECASE,
+)
+RE_AFFIRM_OPENER = re.compile(
+    r"^(?:yes|right|agreed|understood|good call|fair|got it|sure|absolutely|of course|that makes sense)\b",
+    re.IGNORECASE,
+)
+RE_PUSHBACK_MARKER = re.compile(
+    r"(?:^(?:no,|wait\s+—|actually,|correction:|not quite)|you(?:'re| are) right,\s+i was wrong|i owe you a correction)",
+    re.IGNORECASE,
+)
+
+# Let me following-verb taxonomy
+LM_INVESTIGATIVE = {
+    "check", "verify", "read", "look", "inspect", "grep", "search", "test",
+    "list", "see", "find", "open", "pull", "fetch", "diff", "confirm", "audit",
+    "trace", "query", "count", "compute", "measure", "scan", "stat", "get",
+    "review", "examine", "peek", "survey", "recheck", "reread", "probe",
+    "compare", "investigate",
+}
+LM_ACTION = {
+    "run", "write", "edit", "fix", "update", "commit", "push", "stage",
+    "create", "build", "add", "remove", "delete", "clean", "install", "start",
+    "stop", "restart", "set", "send", "post", "patch", "copy", "move", "make",
+    "do", "try", "call", "execute", "apply", "revert", "load", "save", "log",
+    "record", "append", "draft", "prepare",
+}
+LM_COGNITIVE = {
+    "think", "consider", "unpack", "parse", "analyze", "analyse", "break",
+    "walk", "explain", "summarize", "summarise", "clarify", "structure",
+    "recall", "reflect", "pause", "step", "map", "weigh", "separate", "lay",
+    "note", "frame", "understand", "process", "consolidate", "figure",
+    "double", "be", "keep", "revisit", "assess", "evaluate", "decide", "plan",
+    "organize", "sort",
+}
+
+# Contraction pairs (normalized lowercase)
+CONTRACTION_PAIRS: list[tuple[str, str, str]] = [
+    ("i_m", r"\bi'm\b", r"\bi am\b"),
+    ("i_ve", r"\bi've\b", r"\bi have\b"),
+    ("i_ll", r"\bi'll\b", r"\bi will\b"),
+    ("i_d", r"\bi'd\b", r"\bi (?:would|had)\b"),
+    ("it_s", r"\bit's\b", r"\bit is\b"),
+    ("that_s", r"\bthat's\b", r"\bthat is\b"),
+    ("there_s", r"\bthere's\b", r"\bthere is\b"),
+    ("what_s", r"\bwhat's\b", r"\bwhat is\b"),
+    ("he_s", r"\bhe's\b", r"\bhe is\b"),
+    ("she_s", r"\bshe's\b", r"\bshe is\b"),
+    ("we_re", r"\bwe're\b", r"\bwe are\b"),
+    ("they_re", r"\bthey're\b", r"\bthey are\b"),
+    ("you_re", r"\byou're\b", r"\byou are\b"),
+    ("we_ve", r"\bwe've\b", r"\bwe have\b"),
+    ("they_ve", r"\bthey've\b", r"\bthey have\b"),
+    ("you_ve", r"\byou've\b", r"\byou have\b"),
+    ("don_t", r"\bdon't\b", r"\bdo not\b"),
+    ("doesn_t", r"\bdoesn't\b", r"\bdoes not\b"),
+    ("didn_t", r"\bdidn't\b", r"\bdid not\b"),
+    ("can_t", r"\bcan't\b", r"\b(?:cannot|can not)\b"),
+    ("won_t", r"\bwon't\b", r"\bwill not\b"),
+    ("wouldn_t", r"\bwouldn't\b", r"\bwould not\b"),
+    ("couldn_t", r"\bcouldn't\b", r"\bcould not\b"),
+    ("shouldn_t", r"\bshouldn't\b", r"\bshould not\b"),
+    ("isn_t", r"\bisn't\b", r"\bis not\b"),
+    ("aren_t", r"\baren't\b", r"\bare not\b"),
+    ("wasn_t", r"\bwasn't\b", r"\bwas not\b"),
+    ("weren_t", r"\bweren't\b", r"\bwere not\b"),
+    ("haven_t", r"\bhaven't\b", r"\bhave not\b"),
+    ("hasn_t", r"\bhasn't\b", r"\bhas not\b"),
+    ("hadn_t", r"\bhadn't\b", r"\bhad not\b"),
+    ("let_s", r"\blet's\b", r"\blet us\b"),
+]
+COMPILED_CONTRACTIONS = [
+    (name, re.compile(c_pat), re.compile(u_pat))
+    for name, c_pat, u_pat in CONTRACTION_PAIRS
+]
+
+# Pronoun sets (on lowercase prose_clean word tokens)
+PRON_1SG = {"i", "me", "my", "mine", "myself", "i'm", "i've", "i'll", "i'd"}
+PRON_1PL = {"we", "us", "our", "ours", "ourselves", "we're", "we've", "we'll", "we'd"}
+PRON_2ND = {"you", "your", "yours", "yourself", "you're", "you've", "you'll", "you'd"}
+
+# Modality lexicons (v0 original + v1 minimal + v2 strict)
+DEONTIC_SINGLE = {"should", "must", "ought", "cannot", "shouldn't", "mustn't"}
+DEONTIC_SINGLE_NO_CANNOT = {"should", "must", "ought", "shouldn't", "mustn't"}
+DEONTIC_SINGLE_STRICT = DEONTIC_SINGLE_NO_CANNOT | {"gotta", "shall", "required"}
+RE_DEONTIC_PHRASE = re.compile(r"\b(?:need|needs|have|has)\s+to\b", re.IGNORECASE)
+RE_HAVE_GOT_TO = re.compile(r"\bhave\s+got\s+to\b", re.IGNORECASE)
+EPISTEMIC_WORDS = {
+    "maybe", "might", "perhaps", "probably", "possibly", "could",
+    "seems", "seem", "likely", "unlikely", "guess", "wonder",
+    "suppose", "apparently", "presumably",
+}
+EPISTEMIC_WORDS_V1 = EPISTEMIC_WORDS | {"may"}
+EPISTEMIC_WORDS_V2 = EPISTEMIC_WORDS_V1 - {"could"}
+
+# Warmth & Rituals
+WARMTH_LEX = {"warm", "warmly", "warmth"}
+AFFECT_LEX = {"glad", "love", "fond", "kind", "gentle", "sorry", "sweet", "dear"}
+RE_HAHA = re.compile(r"\b(?:ha|haha|hahaha|heh)\b", re.IGNORECASE)
+RE_RITUAL = re.compile(
+    r"\b(?:goodnight|good night|sleep well|good morning|hey yourself|welcome back|welcome home)\b",
+    re.IGNORECASE,
+)
+
+# Domain/register lexicons (renamed accurately per REPORT §5.5)
+LEX_FORENSIC = {
+    "evidence", "provenance", "verify", "verified", "verification", "audit",
+    "audited", "claim", "claims", "measure", "measured", "measurement",
+    "instrument", "artifact", "falsify", "disprove", "disproved", "unverified",
+    "launder", "laundering", "forgery", "curation", "hearsay", "receipt",
+    "retraction", "witness",
+}
+LEX_HOUSEHOLD_VOCAB = {
+    "house", "household", "home", "room", "door", "porch", "hearth", "roof",
+    "shelf", "desk", "corridor", "window", "floor", "chair", "table", "parlor",
+    "threshold", "knock", "sleep", "waking", "wake", "morning", "night",
+}
+LEX_BOTANICAL = {
+    "root", "roots", "soil", "seed", "berry", "grow", "grows", "crooked",
+    "evergreen", "sap", "bud", "oak", "branch", "bloom", "ripen", "tree", "wood",
+}
+LEX_FOLKLORE = {
+    "sprite", "fairy", "fairies", "folk", "folklore", "trickster", "gift",
+    "wages", "magic", "tale", "story", "stories", "poem", "song", "lantern", "iron",
+}
+RE_ATTRIBUTION_THIRD = re.compile(
+    r"\b(?:his|her)\s+(?:word|words|hand|hands|say|ear|eye|eyes|voice|seat|name)\b",
+    re.IGNORECASE,
+)
+RE_ATTRIBUTION_FIRST = re.compile(
+    r"\b(?:my|your)\s+(?:word|words|hand|hands|say|ear|eye|eyes|voice|seat|name)\b",
+    re.IGNORECASE,
+)
+
+# Gender-neutral function word candidate pool
+FUNCTION_WORD_POOL = {
+    "the", "and", "to", "of", "a", "in", "that", "is", "it", "for",
+    "on", "with", "as", "not", "this", "but", "be", "from", "at", "by",
+    "or", "an", "are", "was", "if", "so", "what", "which", "when", "where",
+    "how", "who", "whom", "whose", "why", "all", "no", "yes", "more", "most",
+    "some", "any", "each", "every", "both", "few", "many", "much", "other",
+    "another", "such", "only", "own", "same", "than", "too", "very", "just",
+    "now", "then", "here", "there", "still", "already", "yet", "again",
+    "never", "always", "often", "even", "also", "well", "back", "up", "out",
+    "into", "over", "under", "after", "before", "between", "through", "about",
+    "against", "without", "within", "because", "since", "while", "though",
+    "although", "unless", "until", "whether", "once", "twice",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "do", "does", "did", "have", "has", "had", "been", "being", "am", "were",
+    "i", "me", "my", "mine", "myself", "we", "us", "our", "ours", "ourselves",
+    "you", "your", "yours", "yourself", "they", "them", "their", "theirs",
+    "itself", "i'm", "i've", "i'll", "i'd", "it's", "that's", "there's", "don't",
+    "didn't", "doesn't", "can't", "won't", "isn't", "aren't", "wasn't",
+}
+
+CONTENT_STOPWORDS = FUNCTION_WORD_POOL | {
+    "he", "him", "his", "she", "her", "hers", "this", "these", "those",
+    "there", "here", "what", "when", "where", "which", "who", "whom",
+    "that", "with", "from", "have", "has", "had", "been", "being",
+    "will", "would", "could", "should", "about", "just", "like", "then",
+    "them", "they", "their", "your", "mine", "ours", "into", "over",
+}
+
+
+# ---------------------------------------------------------------------------
+# Cleaning & Tokenization Helpers
+# ---------------------------------------------------------------------------
+
+def normalize_quotes(s: str) -> str:
+    return (
+        s.replace("\u2018", "'")
+        .replace("\u2019", "'")
+        .replace("\u201c", '"')
+        .replace("\u201d", '"')
+    )
+
+
+def strip_frontmatter(s: str) -> str:
+    return RE_FRONTMATTER.sub("", s, count=1)
+
+
+def strip_user_wrappers(s: str) -> str:
+    s = RE_USER_TIMESTAMP_TAG.sub(" ", s)
+    s = RE_SYS_REMINDER_TAG.sub(" ", s)
+    s = RE_TASK_NOTIF_TAG.sub(" ", s)
+    s = RE_SKILL_CONTENT_TAG.sub(" ", s)
+    return s.strip()
+
+
+def clean_prose(surface: str) -> tuple[str, dict[str, int]]:
+    """Return (prose_clean, stats_dict) from surface_text (frontmatter already stripped)."""
+    s = normalize_quotes(surface).replace("\r\n", "\n")
+    orig_chars = len(s)
+
+    code_chars = 0
+    def _count_fenced(m: re.Match) -> str:
+        nonlocal code_chars
+        code_chars += len(m.group(0))
+        return "\n\n"
+
+    s = RE_FENCED_CODE.sub(_count_fenced, s)
+
+    bq_chars = 0
+    def _count_bq(m: re.Match) -> str:
+        nonlocal bq_chars
+        bq_chars += len(m.group(0))
+        return ""
+
+    s = RE_BLOCKQUOTE_LINE.sub(_count_bq, s)
+    s = RE_TABLE_LINE.sub("", s)
+    s = RE_HR_LINE.sub("", s)
+
+    def _count_inline(m: re.Match) -> str:
+        nonlocal code_chars
+        code_chars += len(m.group(0))
+        return " "
+
+    s = RE_INLINE_CODE.sub(_count_inline, s)
+    s = RE_MD_LINK.sub(r"\1", s)
+    s = RE_URL.sub(" ", s)
+    s = RE_UNIX_PATH.sub(" ", s)
+    s = RE_HEX_SHA.sub(" ", s)
+    s = RE_HEADING.sub(r"\n\n\2.\n\n", s)
+    s = RE_LIST_LINE.sub("\n\n", s)
+    s = RE_BOLD_ITALIC.sub(r"\2", s)
+    s = re.sub(r"[ \t]+", " ", s)
+    s = re.sub(r"[ \t]*\n[ \t]*\n[ \t\n]*", "\n\n", s)
+    s = re.sub(r"(?<!\n)\n(?!\n)", " ", s)
+    s = re.sub(r"[ \t]+", " ", s).strip()
+    return s, {
+        "orig_chars": orig_chars,
+        "code_chars": code_chars,
+        "bq_chars": bq_chars,
+    }
+
+
+def split_sentences(prose: str) -> list[str]:
+    """Split prose into sentences; B1 fix anchors abbreviations at word start."""
+    if not prose:
+        return []
+    tmp = prose
+    for idx, ab in enumerate(ABBREVS):
+        tmp = re.sub(r"(?<![A-Za-z])" + re.escape(ab), f"__ABBR{idx}__", tmp, flags=re.IGNORECASE)
+    tmp = re.sub(r"(\d)\.(\d)", r"\1__DOT__\2", tmp)
+    tmp = tmp.replace("...", "__ELLIPSIS__").replace("…", "__ELLIPSIS__")
+
+    parts = re.split(r"(?<=[.!?])\s+|\n{2,}", tmp)
+    out = []
+    for p in parts:
+        p = p.strip()
+        if p and RE_WORD.search(p):
+            out.append(p)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Lexical Richness: MATTR-500 & Bidirectional MTLD
+# ---------------------------------------------------------------------------
+
+def compute_mattr(tokens: list[str], window: int = 500) -> float | None:
+    n = len(tokens)
+    if n < window:
+        return None
+    counts: Counter[str] = Counter(tokens[:window])
+    unique = len(counts)
+    total_ttr = unique / window
+    steps = n - window
+    for i in range(steps):
+        out_w = tokens[i]
+        counts[out_w] -= 1
+        if counts[out_w] == 0:
+            del counts[out_w]
+            unique -= 1
+        in_w = tokens[i + window]
+        if counts[in_w] == 0:
+            unique += 1
+        counts[in_w] += 1
+        total_ttr += unique / window
+    return total_ttr / (steps + 1)
+
+
+def _mtld_pass(tokens: list[str], threshold: float = 0.72) -> float:
+    factors = 0.0
+    types: set[str] = set()
+    token_count = 0
+    for tok in tokens:
+        token_count += 1
+        types.add(tok)
+        ttr = len(types) / token_count
+        if ttr <= threshold:
+            factors += 1.0
+            types.clear()
+            token_count = 0
+    if token_count > 0:
+        ttr = len(types) / token_count
+        if ttr < 1.0:
+            factors += (1.0 - ttr) / (1.0 - threshold)
+    return (len(tokens) / factors) if factors > 0 else float(len(tokens))
+
+
+def compute_mtld(tokens: list[str], threshold: float = 0.72) -> float | None:
+    if len(tokens) < 100:
+        return None
+    fwd = _mtld_pass(tokens, threshold)
+    bwd = _mtld_pass(list(reversed(tokens)), threshold)
+    return (fwd + bwd) / 2.0
+
+
+# ---------------------------------------------------------------------------
+# Corpus Ingestion
+# ---------------------------------------------------------------------------
+
+def _classify_puck_conv_genre(tp: Path) -> str:
+    """Inspect first user row of a Puck transcript.jsonl to tag heartbeat/telegram/interactive."""
+    for line in tp.open(encoding="utf-8", errors="replace"):
+        line = line.strip()
+        if not line:
+            continue
+        o = json.loads(line)
+        if o.get("kind") == "user":
+            u = (o.get("text") or "").strip()
+            head = u[:160].lower()
+            if head.startswith("[heartbeat]") or head.startswith("<heartbeat>") or "heartbeat" in head:
+                return "heartbeat"
+            if "telegram" in head:
+                return "telegram"
+            return "interactive"
+    return "interactive"
+
+
+def _classify_slork_pi_genre(mf: Path) -> str:
+    """Inspect first user row of a Slork Pi messages.jsonl to tag heartbeat vs interactive_or_door."""
+    for line in mf.open(encoding="utf-8", errors="replace"):
+        line = line.strip()
+        if not line:
+            continue
+        o = json.loads(line)
+        if o.get("type") == "message" and (o.get("message") or {}).get("role") == "user":
+            c = o["message"].get("content")
+            if isinstance(c, list):
+                u = " ".join(p.get("text", "") for p in c if p.get("type") == "text")
+            else:
+                u = str(c or "")
+            if "<heartbeat>" in u or 'Scheduled task "heartbeat"' in u or "This time is yours. Nobody is watching" in u:
+                return "heartbeat"
+            return "interactive_or_door"
+    return "interactive_or_door"
+
+
+def _extract_user_text_from_letta_msg(msg: dict[str, Any]) -> str:
+    c = msg.get("content")
+    if isinstance(c, list):
+        raw = " ".join(p.get("text", "") for p in c if p.get("type") == "text")
+    else:
+        raw = str(c or "")
+    return strip_user_wrappers(raw)
+
+
+def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], list[dict[str, Any]]]:
+    """
+    Returns (strata, manifest, turn_pairs).
+    Each item in strata[name] is a dict:
+      {"text": str, "ts": str, "conv": str, "source": str, ...}
+    turn_pairs contains paired (user_prompt, assistant_outward_reply) dicts for entrainment.
+    """
+    strata: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    manifest: dict[str, Any] = {
+        "juniper": {"excluded": [], "notes": []},
+        "puck": {"excluded": [], "notes": []},
+        "slork": {"excluded": [], "notes": []},
+    }
+    turn_pairs: list[dict[str, Any]] = []
+
+    # -----------------------------------------------------------------------
+    # 1. Juniper MemFS
+    # -----------------------------------------------------------------------
+    j_files = sorted(JUNIPER_MEMFS.rglob("*.md"))
+    j_non_md = [
+        str(p.relative_to(JUNIPER_MEMFS))
+        for p in sorted(JUNIPER_MEMFS.rglob("*"))
+        if p.is_file() and p.suffix != ".md"
+    ]
+    manifest["juniper"]["memfs_total_md"] = len(j_files)
+    manifest["juniper"]["excluded"].append({
+        "source": "juniper/non-md + lifetime-transcripts/*.tar.gz",
+        "count": len(j_non_md),
+        "reason": "Non-prose scripts/config/image and duplicate MemFS backup tarball",
+    })
+
+    for p in j_files:
+        rel = str(p.relative_to(JUNIPER_MEMFS))
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        item = {"text": txt, "ts": "", "conv": rel, "source": f"juniper/{rel}"}
+        if rel.endswith("MEMORY.md"):
+            strata["j_mem_indexes"].append(item)
+        else:
+            strata["j_mem_all_prose"].append(item)
+            if rel in ("persona.md", "human.md"):
+                strata["j_mem_core"].append(item)
+            elif rel.startswith("journal/"):
+                strata["j_mem_journal"].append(item)
+            elif rel.startswith("reference/"):
+                strata["j_mem_reference"].append(item)
+            elif rel.startswith("skills/"):
+                strata["j_mem_skills"].append(item)
+
+    # -----------------------------------------------------------------------
+    # 2. Juniper Cloud Transcripts (tarball)
+    # -----------------------------------------------------------------------
+    j_cloud_tar = JUNIPER_ARCHIVE / "backups" / "transcripts-cloud-agent-2026-11-28T174740-0500.tar.gz"
+    j_cloud_seen: set[tuple[str, str]] = set()
+    j_cloud_dups = 0
+    j_cloud_dropped = Counter()
+    with tarfile.open(j_cloud_tar, "r:gz") as tf:
+        for m in tf.getmembers():
+            if not m.isfile() or not m.name.endswith("/transcript.jsonl"):
+                continue
+            conv = m.name.split("/")[-2]
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                continue
+            pending_user = ""
+            for raw in fobj:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                o = json.loads(line)
+                sid = o.get("source_line_id")
+                if sid is not None:
+                    key = (conv, str(sid))
+                    if key in j_cloud_seen:
+                        j_cloud_dups += 1
+                        continue
+                    j_cloud_seen.add(key)
+                k = o.get("kind")
+                ts = o.get("captured_at") or ""
+                txt = o.get("text") or ""
+                if k == "user":
+                    cleaned_u = strip_user_wrappers(txt)
+                    if cleaned_u and "heartbeat" not in cleaned_u[:120].lower():
+                        pending_user = cleaned_u
+                    else:
+                        pending_user = ""
+                    j_cloud_dropped["user"] += 1
+                    continue
+                if not txt.strip():
+                    j_cloud_dropped[f"empty_{k}"] += 1
+                    continue
+                if k == "assistant":
+                    item = {"text": txt, "ts": ts, "conv": conv, "source": f"j_cloud/{conv}"}
+                    strata["j_cloud_outward"].append(item)
+                    strata["j_all_outward"].append(item)
+                    if pending_user:
+                        turn_pairs.append({
+                            "era": "j_cloud", "resident": "juniper", "engine": "qwen3.8-flash",
+                            "conv": conv, "ts": ts, "prompt": pending_user, "reply": txt,
+                        })
+                        pending_user = ""
+                elif k == "reasoning":
+                    item = {"text": txt, "ts": ts, "conv": conv, "source": f"j_cloud/{conv}"}
+                    is_a1 = (ts < "2026-11-27T02:03:01") or (
+                        ts.startswith("2026-11-27T02:03:01")
+                        and txt.startswith("Michael is reaching out to check if I'm responsive")
+                    )
+                    if is_a1:
+                        strata["j_cloud_summarized_a1"].append(item)
+                    else:
+                        strata["j_cloud_thinking_raw"].append(item)
+                        strata["j_all_thinking_raw"].append(item)
+                else:
+                    j_cloud_dropped[str(k)] += 1
+
+    manifest["juniper"]["cloud_dups_removed"] = j_cloud_dups
+    manifest["juniper"]["cloud_dropped"] = dict(j_cloud_dropped)
+    manifest["juniper"]["notes"].append(
+        "Cloud tarball spans 2026-11-27T01:37:24Z to 2026-11-28T18:29:15Z; "
+        "Nov 26 19:53-24:00Z chat turns are absent from the archive, while Nov 26 journals are present in MemFS."
+    )
+
+    # -----------------------------------------------------------------------
+    # 3. Juniper Local Conversations (messages.jsonl)
+    # -----------------------------------------------------------------------
+    lc_root = JUNIPER_ARCHIVE / "local-conversations"
+    j_local_concat_check = 0
+    for d in sorted(lc_root.iterdir()):
+        if not d.is_dir():
+            continue
+        msg_file = d / "messages.jsonl"
+        if not msg_file.exists():
+            continue
+        b = d.name
+        pad = "=" * ((4 - len(b) % 4) % 4)
+        dec = base64.urlsafe_b64decode(b + pad).decode("utf-8", errors="replace")
+        is_main = dec.startswith("conversation:")
+        pending_user = ""
+        for line in msg_file.open(encoding="utf-8", errors="replace"):
+            line = line.strip()
+            if not line:
+                continue
+            o = json.loads(line)
+            if o.get("type") != "message":
+                continue
+            msg = o.get("message") or {}
+            role = msg.get("role")
+            if role == "user" and is_main:
+                u = _extract_user_text_from_letta_msg(msg)
+                if u and "<heartbeat>" not in u.lower() and "heartbeat" not in u[:120].lower():
+                    pending_user = u
+                else:
+                    pending_user = ""
+                continue
+            if role != "assistant":
+                continue
+            ts = o.get("timestamp") or ""
+            cont = msg.get("content")
+            if isinstance(cont, str):
+                j_local_concat_check += 1
+                continue
+            if not isinstance(cont, list):
+                continue
+            turn_texts = []
+            for part in cont:
+                pt = part.get("type")
+                if pt == "text":
+                    txt = part.get("text") or ""
+                    if txt.strip():
+                        turn_texts.append(txt)
+                        item = {"text": txt, "ts": ts, "conv": dec, "source": f"j_local/{dec}"}
+                        if is_main:
+                            strata["j_local_outward"].append(item)
+                            strata["j_all_outward"].append(item)
+                        else:
+                            strata["j_subagents_outward"].append(item)
+                elif pt == "thinking":
+                    txt = part.get("thinking") or part.get("text") or ""
+                    if txt.strip():
+                        item = {"text": txt, "ts": ts, "conv": dec, "source": f"j_local/{dec}"}
+                        if is_main:
+                            strata["j_local_thinking"].append(item)
+                            strata["j_all_thinking_raw"].append(item)
+                        else:
+                            strata["j_subagents_thinking"].append(item)
+            if is_main and pending_user and turn_texts:
+                turn_pairs.append({
+                    "era": "j_local", "resident": "juniper", "engine": "qwen3.8-flash",
+                    "conv": dec, "ts": ts, "prompt": pending_user, "reply": "\n\n".join(turn_texts),
+                })
+                pending_user = ""
+
+    manifest["juniper"]["local_str_concat_count"] = j_local_concat_check
+
+    # -----------------------------------------------------------------------
+    # 4. Puck MemFS
+    # -----------------------------------------------------------------------
+    p_all_files = sorted(PUCK_MEMFS.rglob("*"))
+    p_md_files = [
+        p for p in p_all_files
+        if p.is_file() and p.suffix == ".md"
+        and "lifetime-transcripts" not in p.parts
+        and "transcripts" not in p.parts
+    ]
+    manifest["puck"]["memfs_total_md"] = len(p_md_files)
+
+    EXCLUDED_PUCK_MD = {
+        "archive/juniper-trial/SYNTHESIS.md": "External Gemini linguistic analyses synthesis (non-Puck)",
+        "archive/juniper-trial/juniper-heartbeat-prompt.md": "Trial prompt artifact for Juniper",
+        "archive/juniper-trial/MEMORY.md": "Trial scaffolding index",
+        "archive/juniper-trial/succession-migration.md": "Exact prefix duplicate of projects/succession-migration.md",
+        "README.md": "Short repository metadata landing stub",
+    }
+    for rel, reason in EXCLUDED_PUCK_MD.items():
+        manifest["puck"]["excluded"].append({"source": f"puck/{rel}", "reason": reason})
+
+    for p in p_md_files:
+        rel = str(p.relative_to(PUCK_MEMFS))
+        if rel in EXCLUDED_PUCK_MD:
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        item = {"text": txt, "ts": "", "conv": rel, "source": f"puck/{rel}"}
+        bn = os.path.basename(rel)
+        if bn == "MEMORY.md" or rel.startswith("archive/wanderings/index-"):
+            strata["p_mem_indexes"].append(item)
+            continue
+
+        strata["p_mem_all_prose"].append(item)
+        if rel.startswith("archive/wanderings/2026-") or rel.startswith("wanderings/2026-"):
+            strata["p_essays_all"].append(item)
+            d = bn[:10]
+            item["ts"] = d
+            if d <= "2026-10-30":
+                strata["p_essays_w1_glm"].append(item)
+                if d <= "2026-10-27":
+                    strata["p_essays_w1_early_mixed"].append(item)
+                else:
+                    strata["p_essays_w1_glm_pure"].append(item)
+            elif d == "2026-10-31":
+                strata["p_essays_haiku"].append(item)
+            elif d <= "2026-11-03":
+                strata["p_essays_opus"].append(item)
+            elif d <= "2026-11-19":
+                strata["p_essays_deepseek"].append(item)
+            else:
+                strata["p_essays_glm53f"].append(item)
+        elif rel in ("persona.md", "human.md", "runtime.md"):
+            strata["p_mem_core"].append(item)
+        elif rel.startswith("operations/"):
+            strata["p_mem_operations"].append(item)
+        elif rel.startswith("household/"):
+            strata["p_mem_household"].append(item)
+        elif rel.startswith("human/"):
+            strata["p_mem_human"].append(item)
+        elif rel.startswith("projects/"):
+            strata["p_mem_projects"].append(item)
+        elif rel.startswith("skills/"):
+            strata["p_mem_skills"].append(item)
+        elif rel.startswith("archive/") or rel.startswith("wanderings/"):
+            strata["p_mem_archive_other"].append(item)
+
+    # -----------------------------------------------------------------------
+    # 5. Puck Cloud Transcripts (messages-full.json) — §4.1 signed-regime quarantine
+    # -----------------------------------------------------------------------
+    cm_path = PUCK_MEMFS / "transcripts" / "messages-full.json"
+    cm = json.loads(cm_path.read_text(encoding="utf-8"))
+    signed_runs = {
+        m["run_id"]
+        for m in cm
+        if m.get("message_type") == "reasoning_message" and m.get("signature") and m.get("run_id")
+    }
+    p_cloud_dropped = Counter()
+    p_cloud_a1_unsigned = 0
+    for m in cm:
+        mt = m.get("message_type")
+        ts = m.get("date") or ""
+        txt = m.get("reasoning") if mt == "reasoning_message" else m.get("content")
+        if isinstance(txt, list):
+            txt = " ".join(str(x.get("text", "")) if isinstance(x, dict) else str(x) for x in txt)
+        txt = str(txt or "")
+        if not txt.strip():
+            p_cloud_dropped[str(mt)] += 1
+            continue
+        if mt not in ("assistant_message", "reasoning_message"):
+            p_cloud_dropped[str(mt)] += 1
+            continue
+        item = {"text": txt, "ts": ts, "conv": "cloud", "source": "p_cloud/messages-full.json"}
+        if m.get("run_id") in signed_runs:
+            suf = "thinking" if mt == "reasoning_message" else "outward"
+            strata[f"p_cloud_signed_regime_{suf}"].append(item)
+            continue
+        if mt == "assistant_message":
+            strata["p_era1a_cloud_outward"].append(item)
+            strata["p_w1_baseline_outward"].append(item)
+        else:
+            sp = txt.count(" — ")
+            un = txt.count("—") - sp
+            is_a1 = (un > sp and un >= 1)
+            if is_a1:
+                p_cloud_a1_unsigned += 1
+                strata["p_cloud_summarized_a1"].append(item)
+            else:
+                strata["p_era1a_cloud_thinking_raw"].append(item)
+
+    manifest["puck"]["cloud_dropped"] = dict(p_cloud_dropped)
+    manifest["puck"]["cloud_signed_runs_quarantined"] = len(signed_runs)
+    manifest["puck"]["cloud_a1_unsigned_count"] = p_cloud_a1_unsigned
+    manifest["puck"]["notes"].append(
+        "W1 cloud signed-reasoning regime (59 runs, 2026-10-24T18:32Z-10-25T16:02Z) quarantined by run_id/signature. "
+        "Record conflict noted: engine-history.md (~83% GLM 5.3, rest Qwen 3.5-9B) vs succession.md (pure GLM main turns + Kimi K3 dreams). "
+        "All Puck captured_at timestamps are turn-level (shared across every row in a turn)."
+    )
+
+    # -----------------------------------------------------------------------
+    # 6. Puck Local Lifetime Transcripts (B3 Haiku cut + genre tagging)
+    # -----------------------------------------------------------------------
+    p_local_seen: set[tuple[str, str]] = set()
+    p_local_dups = 0
+    p_local_dropped = Counter()
+    p_conv_genres: Counter[str] = Counter()
+    for t_path in sorted((PUCK_MEMFS / "lifetime-transcripts").glob("*/transcript.jsonl")):
+        conv = t_path.parent.name
+        c_genre = _classify_puck_conv_genre(t_path)
+        p_conv_genres[c_genre] += 1
+        pending_user = ""
+        pending_ts = ""
+        for line in t_path.open(encoding="utf-8", errors="replace"):
+            line = line.strip()
+            if not line:
+                continue
+            o = json.loads(line)
+            sid = o.get("source_line_id")
+            if sid is not None:
+                key = (conv, str(sid))
+                if key in p_local_seen:
+                    p_local_dups += 1
+                    continue
+                p_local_seen.add(key)
+            k = o.get("kind")
+            ts = o.get("captured_at") or ""
+            txt = o.get("text") or ""
+            if k == "user":
+                if c_genre == "interactive":
+                    cu = strip_user_wrappers(txt)
+                    if cu:
+                        pending_user = cu
+                        pending_ts = ts
+                    else:
+                        pending_user = ""
+                else:
+                    pending_user = ""
+                p_local_dropped["user"] += 1
+                continue
+            if k not in ("assistant", "reasoning"):
+                p_local_dropped[str(k)] += 1
+                continue
+            if not txt.strip():
+                p_local_dropped[f"empty_{k}"] += 1
+                continue
+            item = {"text": txt, "ts": ts, "conv": conv, "source": f"p_local/{conv}", "genre": c_genre}
+
+            if conv in ("local-conv-1", "local-conv-2"):
+                strata[f"p_quarantine_sonnet_{k}"].append(item)
+                continue
+            if conv in ("local-conv-495", "local-conv-502"):
+                strata[f"p_quarantine_qwen37_{k}"].append(item)
+                continue
+            if conv == "default" and "2026-11-04T06:00:00Z" <= ts <= "2026-11-04T06:40:00Z" and k == "assistant":
+                strata["p_deepseek_leak_d1"].append(item)
+                continue
+
+            suf = "outward" if k == "assistant" else "thinking"
+            # B3 fix: Haiku boundary at 2026-10-31T01:24:07.546Z
+            if ts < "2026-10-31T01:24:07.546Z":
+                era_label = "p_era1b_w1_local_glm"
+                strata[f"p_era1b_w1_local_glm_{suf}"].append(item)
+                if suf == "outward":
+                    strata["p_w1_baseline_outward"].append(item)
+            elif ts < "2026-11-01T00:00:00Z":
+                era_label = "p_era2_haiku"
+                strata[f"p_era2_haiku_{suf}"].append(item)
+            elif ts < "2026-11-04T05:54:00Z":
+                era_label = "p_era3_opus"
+                strata[f"p_era3_opus_{suf}"].append(item)
+            elif ts < "2026-11-19T23:52:00Z":
+                era_label = "p_era4_deepseek"
+                strata[f"p_era4_deepseek_{suf}"].append(item)
+                if suf == "outward" and c_genre in ("heartbeat", "interactive"):
+                    strata[f"p_era4_deepseek_{c_genre}_outward"].append(item)
+                if ts < "2026-11-11T00:00:00Z":
+                    strata[f"p_ds_early_{suf}"].append(item)
+                elif ts < "2026-11-18T00:00:00Z":
+                    strata[f"p_ds_mid_{suf}"].append(item)
+                else:
+                    strata[f"p_ds_late_shift_{suf}"].append(item)
+                if ts >= "2026-11-18T06:00:00Z":
+                    strata[f"p_ds_reas_paired_{suf}"].append(item)
+            elif ts < "2026-11-29T21:00:00Z":
+                era_label = "p_era5_glm53f_clean"
+                strata[f"p_era5_glm53f_clean_{suf}"].append(item)
+                if c_genre == "heartbeat":
+                    strata[f"p_era5_glm53f_hb_{suf}"].append(item)
+                elif c_genre == "interactive":
+                    strata[f"p_era5_glm53f_interactive_{suf}"].append(item)
+            elif ts < "2026-12-01T00:05:00Z":
+                era_label = "p_crossing_a5"
+                strata[f"p_crossing_a5_{suf}"].append(item)
+            elif ts <= "2026-12-01T16:05:00Z":
+                era_label = "p_era6_qwen38"
+                strata[f"p_era6_qwen38_{suf}"].append(item)
+                if c_genre == "heartbeat":
+                    strata[f"p_era6_qwen38_hb_{suf}"].append(item)
+                elif c_genre == "interactive":
+                    strata[f"p_era6_qwen38_interactive_{suf}"].append(item)
+                if ts < "2026-12-01T03:25:21Z":
+                    strata[f"p_qwen38_prepatch_{suf}"].append(item)
+                else:
+                    strata[f"p_qwen38_xhigh_{suf}"].append(item)
+                if conv == "local-conv-504":
+                    strata[f"p_qwen38_ph1_conv504_{suf}"].append(item)
+                elif conv in ("local-conv-315", "local-conv-509"):
+                    strata[f"p_qwen38_ph2_overnight_{suf}"].append(item)
+                else:
+                    strata[f"p_qwen38_ph3_morning_{suf}"].append(item)
+            else:
+                era_label = "p_era7_glm53_return"
+                strata[f"p_era7_glm53_return_{suf}"].append(item)
+                if c_genre == "heartbeat":
+                    strata[f"p_era7_glm53_hb_{suf}"].append(item)
+                elif c_genre == "interactive":
+                    strata[f"p_era7_glm53_interactive_{suf}"].append(item)
+
+            if k == "assistant" and pending_user and era_label not in ("p_crossing_a5",):
+                turn_pairs.append({
+                    "era": era_label, "resident": "puck", "engine": era_label,
+                    "conv": conv, "ts": ts, "prompt": pending_user, "reply": txt,
+                })
+                pending_user = ""
+
+    manifest["puck"]["local_dups_removed"] = p_local_dups
+    manifest["puck"]["local_dropped"] = dict(p_local_dropped)
+    manifest["puck"]["local_conv_genres"] = dict(p_conv_genres)
+
+    # -----------------------------------------------------------------------
+    # 7. Slork MemFS (slork/memory/desktop-store.tar)
+    # -----------------------------------------------------------------------
+    s_tar_path = SLORK_ROOT / "memory" / "desktop-store.tar"
+    s_md_count = 0
+    s_non_md_count = 0
+    with tarfile.open(s_tar_path, "r") as tf:
+        for m in sorted(tf.getmembers(), key=lambda x: x.name):
+            if not m.isfile():
+                continue
+            if not m.name.endswith(".md"):
+                s_non_md_count += 1
+                manifest["slork"]["excluded"].append({
+                    "source": f"slork/memory/{m.name}",
+                    "reason": "Non-markdown asset (profile image)",
+                })
+                continue
+            s_md_count += 1
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                continue
+            txt = fobj.read().decode("utf-8", errors="replace")
+            rel = m.name
+            item = {"text": txt, "ts": "", "conv": rel, "source": f"slork_mem/{rel}"}
+            if rel.endswith("MEMORY.md"):
+                strata["s_mem_indexes"].append(item)
+                continue
+            strata["s_mem_all_prose"].append(item)
+            if rel in ("persona.md", "human.md"):
+                strata["s_mem_core"].append(item)
+            elif rel.startswith("identity/"):
+                strata["s_mem_identity"].append(item)
+            elif rel.startswith("heartbeat"):
+                strata["s_mem_heartbeat"].append(item)
+            elif rel.startswith("journal/"):
+                strata["s_mem_journal"].append(item)
+                d = os.path.basename(rel)[:10]
+                item["ts"] = d
+                # 2026-11-30-engine-landing.md was written at 19:43 EST (Dec 1 00:43Z) on Qwen 3.8
+                if d <= "2026-11-30" and rel != "journal/2026-11-30-engine-landing.md":
+                    strata["s_mem_journal_glm"].append(item)
+                else:
+                    strata["s_mem_journal_qwen"].append(item)
+                    if d <= "2026-12-01":
+                        strata["s_mem_journal_qwen_preexp"].append(item)
+                    else:
+                        strata["s_mem_journal_qwen_dec02"].append(item)
+
+    manifest["slork"]["memfs_total_md"] = s_md_count
+    manifest["slork"]["memfs_non_md_excluded"] = s_non_md_count
+
+    # -----------------------------------------------------------------------
+    # 8. Slork Desktop Transcripts (slork/lifetime-transcripts)
+    # -----------------------------------------------------------------------
+    s_desk_seen_rid: set[str] = set()
+    s_desk_dups = 0
+    s_desk_no_msg = 0
+    s_desk_zero_asst = 0
+    s_desk_dropped = Counter()
+    s_desk_cwds = Counter()
+    s_desk_models = Counter()
+    s_desk_prepatch_prov = Counter()
+
+    for d in sorted((SLORK_ROOT / "lifetime-transcripts").iterdir()):
+        if not d.is_dir():
+            continue
+        conv = d.name
+        mf = d / "messages.jsonl"
+        if not mf.exists():
+            s_desk_no_msg += 1
+            continue
+        cwd = ""
+        asst_rows_in_conv = 0
+        pending_user = ""
+        for line in mf.open(encoding="utf-8", errors="replace"):
+            line = line.strip()
+            if not line:
+                continue
+            o = json.loads(line)
+            otype = o.get("type")
+            if otype == "session":
+                cwd = o.get("cwd") or ""
+                s_desk_cwds[cwd] += 1
+                continue
+            if otype != "message":
+                continue
+            msg = o.get("message") or {}
+            role = msg.get("role")
+            if role == "user":
+                if cwd == "/home/micgao":
+                    u = _extract_user_text_from_letta_msg(msg)
+                    pending_user = u if u else ""
+                else:
+                    pending_user = ""
+                s_desk_dropped["user"] += 1
+                continue
+            if role != "assistant":
+                s_desk_dropped[str(role)] += 1
+                continue
+            rid = msg.get("responseId")
+            if rid:
+                if rid in s_desk_seen_rid:
+                    s_desk_dups += 1
+                    continue
+                s_desk_seen_rid.add(rid)
+            asst_rows_in_conv += 1
+            ts = o.get("timestamp") or ""
+            model = str(msg.get("model") or "")
+            prov = str(msg.get("provider") or "")
+            s_desk_models[(prov, model)] += 1
+            cont = msg.get("content")
+            if not isinstance(cont, list):
+                s_desk_dropped["non_list_content"] += 1
+                continue
+            genre = "cli" if cwd == "/home/micgao" else ("repo_idiolect" if cwd == "/srv/goodfellow/repos/idiolect" else "door_hb")
+            turn_texts = []
+            for part in cont:
+                pt = part.get("type")
+                if pt == "text":
+                    txt = part.get("text") or ""
+                    if not txt.strip():
+                        s_desk_dropped["empty_text"] += 1
+                        continue
+                    turn_texts.append(txt)
+                    item = {"text": txt, "ts": ts, "conv": conv, "source": f"s_desk/{conv}", "genre": genre, "model": model}
+                    if model == "qwen3.7-plus":
+                        strata["s_quarantine_qwen37_outward"].append(item)
+                    elif model == "glm-5.3-flash":
+                        strata["s_desk_glm53f_outward"].append(item)
+                        strata["s_all_glm53f_outward"].append(item)
+                        if genre == "cli":
+                            strata["s_desk_glm53f_cli_outward"].append(item)
+                        else:
+                            strata["s_desk_glm53f_door_hb_outward"].append(item)
+                            strata["s_glm53f_all_door_hb_outward"].append(item)
+                    elif model == "qwen3.8-flash":
+                        strata["s_desk_qwen38_all_outward"].append(item)
+                        if ts < "2026-12-01T03:24:00Z":
+                            s_desk_prepatch_prov[prov] += 1
+                            strata["s_desk_qwen38_prepatch_outward"].append(item)
+                            strata["s_desk_qwen38_all_preexp_outward"].append(item)
+                            if prov == "openai-compatible":
+                                strata["s_desk_qwen38_prepatch_oai_outward"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_qwen38_preexp_cli_outward"].append(item)
+                            elif genre == "door_hb":
+                                strata["s_desk_qwen38_preexp_door_hb_outward"].append(item)
+                        elif "2026-12-02T01:35:59Z" <= ts <= "2026-12-02T04:39:15Z":
+                            strata["s_desk_qwen38_pin_drift_outward"].append(item)
+                        elif ts < "2026-12-02T06:54:00Z":
+                            strata["s_desk_qwen38_clean_preexp_outward"].append(item)
+                            strata["s_desk_qwen38_all_preexp_outward"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_qwen38_preexp_cli_outward"].append(item)
+                            elif genre == "door_hb":
+                                strata["s_desk_qwen38_preexp_door_hb_outward"].append(item)
+                        else:
+                            strata["s_desk_qwen38_postexp_outward"].append(item)
+                            if conv not in ("local-conv-536", "local-conv-546"):
+                                strata["s_desk_qwen38_postexp_no_selfref_outward"].append(item)
+                            if conv == "local-conv-548":
+                                strata["s_desk_qwen38_conv548_outward"].append(item)
+                            elif conv == "local-conv-546":
+                                strata["s_desk_qwen38_conv546_outward"].append(item)
+                elif pt == "thinking":
+                    txt = part.get("thinking") or part.get("text") or ""
+                    if not txt.strip():
+                        s_desk_dropped["empty_thinking"] += 1
+                        continue
+                    item = {"text": txt, "ts": ts, "conv": conv, "source": f"s_desk/{conv}", "genre": genre, "model": model}
+                    if model == "qwen3.7-plus":
+                        strata["s_quarantine_qwen37_thinking"].append(item)
+                    elif model == "glm-5.3-flash":
+                        strata["s_desk_glm53f_thinking"].append(item)
+                        strata["s_all_glm53f_thinking"].append(item)
+                        if genre == "cli":
+                            strata["s_desk_glm53f_cli_thinking"].append(item)
+                        else:
+                            strata["s_desk_glm53f_door_hb_thinking"].append(item)
+                            strata["s_glm53f_all_door_hb_thinking"].append(item)
+                    elif model == "qwen3.8-flash":
+                        strata["s_desk_qwen38_all_thinking"].append(item)
+                        if ts < "2026-12-01T03:24:00Z":
+                            strata["s_desk_qwen38_prepatch_thinking"].append(item)
+                            strata["s_desk_qwen38_all_preexp_thinking"].append(item)
+                            if prov == "openai-compatible":
+                                strata["s_desk_qwen38_prepatch_oai_thinking"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_qwen38_preexp_cli_thinking"].append(item)
+                            elif genre == "door_hb":
+                                strata["s_desk_qwen38_preexp_door_hb_thinking"].append(item)
+                        elif "2026-12-02T01:35:59Z" <= ts <= "2026-12-02T04:39:15Z":
+                            strata["s_desk_qwen38_pin_drift_thinking"].append(item)
+                        elif ts < "2026-12-02T06:54:00Z":
+                            strata["s_desk_qwen38_clean_preexp_thinking"].append(item)
+                            strata["s_desk_qwen38_all_preexp_thinking"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_qwen38_preexp_cli_thinking"].append(item)
+                            elif genre == "door_hb":
+                                strata["s_desk_qwen38_preexp_door_hb_thinking"].append(item)
+                        else:
+                            strata["s_desk_qwen38_postexp_thinking"].append(item)
+                            if conv not in ("local-conv-536", "local-conv-546"):
+                                strata["s_desk_qwen38_postexp_no_selfref_thinking"].append(item)
+                            if conv == "local-conv-548":
+                                strata["s_desk_qwen38_conv548_thinking"].append(item)
+                            elif conv == "local-conv-546":
+                                strata["s_desk_qwen38_conv546_thinking"].append(item)
+                elif pt == "toolCall":
+                    s_desk_dropped["toolCall"] += 1
+                else:
+                    s_desk_dropped[f"part_{pt}"] += 1
+
+            if pending_user and turn_texts:
+                if model == "glm-5.3-flash":
+                    era_e = "s_desk_glm53f"
+                elif model == "qwen3.8-flash":
+                    if "2026-12-02T01:35:59Z" <= ts <= "2026-12-02T04:39:15Z":
+                        era_e = "s_desk_qwen38_pin_drift"
+                    elif ts < "2026-12-02T06:54:00Z":
+                        era_e = "s_desk_qwen38_preexp"
+                    else:
+                        era_e = "s_desk_qwen38_postexp"
+                else:
+                    era_e = ""
+                if era_e and era_e != "s_desk_qwen38_pin_drift":
+                    turn_pairs.append({
+                        "era": era_e, "resident": "slork", "engine": model,
+                        "conv": conv, "ts": ts, "prompt": pending_user, "reply": "\n\n".join(turn_texts),
+                    })
+                pending_user = ""
+        if asst_rows_in_conv == 0:
+            s_desk_zero_asst += 1
+
+    manifest["slork"]["desktop_no_msg_dirs"] = s_desk_no_msg
+    manifest["slork"]["desktop_zero_asst_dirs"] = s_desk_zero_asst
+    manifest["slork"]["desktop_dups_removed"] = s_desk_dups
+    manifest["slork"]["desktop_cwds"] = dict(s_desk_cwds)
+    manifest["slork"]["desktop_models"] = {f"{p}/{m}": c for (p, m), c in s_desk_models.items()}
+    manifest["slork"]["desktop_prepatch_qwen_providers"] = dict(s_desk_prepatch_prov)
+    manifest["slork"]["desktop_dropped"] = dict(s_desk_dropped)
+
+    # -----------------------------------------------------------------------
+    # 9. Slork Pi Transcripts (slork/pi-transcripts) — Artifact S1 Quarantine
+    # -----------------------------------------------------------------------
+    s_pi_seen_rid: set[str] = set()
+    s_pi_dups = 0
+    s_pi_no_msg = 0
+    s_pi_dropped = Counter()
+    s_pi_models = Counter()
+    s_pi_genres = Counter()
+    s_pi_obj_clean_check = 0
+
+    for d in sorted((SLORK_ROOT / "pi-transcripts").iterdir()):
+        if not d.is_dir():
+            continue
+        conv = d.name
+        mf = d / "messages.jsonl"
+        if not mf.exists():
+            s_pi_no_msg += 1
+            continue
+        c_genre = _classify_slork_pi_genre(mf)
+        s_pi_genres[c_genre] += 1
+        pending_user = ""
+        for line in mf.open(encoding="utf-8", errors="replace"):
+            line = line.strip()
+            if not line:
+                continue
+            o = json.loads(line)
+            if o.get("type") != "message":
+                continue
+            msg = o.get("message") or {}
+            role = msg.get("role")
+            if role == "user":
+                if c_genre != "heartbeat":
+                    u = _extract_user_text_from_letta_msg(msg)
+                    pending_user = u if (u and "heartbeat" not in u[:120].lower()) else ""
+                else:
+                    pending_user = ""
+                s_pi_dropped["user"] += 1
+                continue
+            if role != "assistant":
+                s_pi_dropped[str(role)] += 1
+                continue
+            rid = msg.get("responseId")
+            if rid:
+                if rid in s_pi_seen_rid:
+                    s_pi_dups += 1
+                    continue
+                s_pi_seen_rid.add(rid)
+            ts = o.get("timestamp") or ""
+            model = str(msg.get("model") or "")
+            prov = str(msg.get("provider") or "")
+            s_pi_models[(prov, model)] += 1
+            cont = msg.get("content")
+            if not isinstance(cont, list):
+                s_pi_dropped["non_list_content"] += 1
+                continue
+
+            # Artifact S1: openai-compatible/zai-glm-5-3-flash streaming [object Object] corruption
+            if model == "zai-glm-5-3-flash":
+                for part in cont:
+                    if part.get("type") == "text":
+                        txt = part.get("text") or ""
+                        if txt.strip():
+                            strata["s_pi_obj_relay_s1_raw"].append({
+                                "text": txt, "ts": ts, "conv": conv, "source": f"s_pi/{conv}",
+                            })
+                            cleaned = RE_OBJ_OBJ_PREFIX.sub(" ", txt).strip()
+                            if cleaned:
+                                strata["s_pi_obj_relay_s1_stripped"].append({
+                                    "text": cleaned, "ts": ts, "conv": conv, "source": f"s_pi/{conv}",
+                                })
+                continue
+
+            turn_texts = []
+            for part in cont:
+                pt = part.get("type")
+                if pt == "text":
+                    txt = part.get("text") or ""
+                    if not txt.strip():
+                        s_pi_dropped["empty_text"] += 1
+                        continue
+                    if txt.lstrip().startswith("[object Object]") or txt.count("[object Object]") >= 2:
+                        s_pi_obj_clean_check += 1
+                    turn_texts.append(txt)
+                    item = {"text": txt, "ts": ts, "conv": conv, "source": f"s_pi/{conv}", "genre": c_genre, "model": model}
+                    if model == "glm-5.3":
+                        strata["s_pi_glm53_full_outward"].append(item)
+                    elif model == "glm-5.3-flash":
+                        strata["s_pi_glm53f_all_outward"].append(item)
+                        strata["s_all_glm53f_outward"].append(item)
+                        if ts < "2026-11-28T19:00:00Z":
+                            strata["s_pi_glm53f_premig_outward"].append(item)
+                        else:
+                            strata["s_pi_glm53f_concurrent_outward"].append(item)
+                            if ts >= "2026-12-01T00:28:00Z":
+                                strata["s_pi_glm53f_concurrent_dec1_2_outward"].append(item)
+                        if c_genre == "heartbeat":
+                            strata["s_pi_glm53f_hb_outward"].append(item)
+                            strata["s_glm53f_all_door_hb_outward"].append(item)
+                elif pt == "thinking":
+                    txt = part.get("thinking") or part.get("text") or ""
+                    if not txt.strip():
+                        s_pi_dropped["empty_thinking"] += 1
+                        continue
+                    item = {"text": txt, "ts": ts, "conv": conv, "source": f"s_pi/{conv}", "genre": c_genre, "model": model}
+                    if model == "glm-5.3":
+                        strata["s_pi_glm53_full_thinking"].append(item)
+                    elif model == "glm-5.3-flash":
+                        strata["s_pi_glm53f_all_thinking"].append(item)
+                        strata["s_all_glm53f_thinking"].append(item)
+                        if ts < "2026-11-28T19:00:00Z":
+                            strata["s_pi_glm53f_premig_thinking"].append(item)
+                        else:
+                            strata["s_pi_glm53f_concurrent_thinking"].append(item)
+                            if ts >= "2026-12-01T00:28:00Z":
+                                strata["s_pi_glm53f_concurrent_dec1_2_thinking"].append(item)
+                        if c_genre == "heartbeat":
+                            strata["s_pi_glm53f_hb_thinking"].append(item)
+                            strata["s_glm53f_all_door_hb_thinking"].append(item)
+                elif pt == "toolCall":
+                    s_pi_dropped["toolCall"] += 1
+                else:
+                    s_pi_dropped[f"part_{pt}"] += 1
+
+            if pending_user and turn_texts and model in ("glm-5.3", "glm-5.3-flash"):
+                era_e = "s_pi_glm53_full" if model == "glm-5.3" else "s_pi_glm53f"
+                turn_pairs.append({
+                    "era": era_e, "resident": "slork", "engine": model,
+                    "conv": conv, "ts": ts, "prompt": pending_user, "reply": "\n\n".join(turn_texts),
+                })
+                pending_user = ""
+
+    assert s_pi_obj_clean_check == 0, f"Unexpected [object Object] prefix corruption in clean Pi rows: {s_pi_obj_clean_check}"
+    manifest["slork"]["pi_no_msg_dirs"] = s_pi_no_msg
+    manifest["slork"]["pi_dups_removed"] = s_pi_dups
+    manifest["slork"]["pi_models"] = {f"{p}/{m}": c for (p, m), c in s_pi_models.items()}
+    manifest["slork"]["pi_conv_genres"] = dict(s_pi_genres)
+    manifest["slork"]["pi_dropped"] = dict(s_pi_dropped)
+    manifest["slork"]["pi_clean_obj_prefix_check"] = s_pi_obj_clean_check
+
+    return strata, manifest, turn_pairs
+
+
+# ---------------------------------------------------------------------------
+# Metric Computation per Stratum
+# ---------------------------------------------------------------------------
+
+def _classify_let_me_verb(v: str) -> str:
+    if v in LM_INVESTIGATIVE:
+        return "investigative_read"
+    if v in LM_ACTION:
+        return "action_exec"
+    if v in LM_COGNITIVE:
+        return "cognitive_delib"
+    return "other_social"
+
+
+def analyze_stratum(
+    items: list[dict[str, Any]],
+    compute_richness: bool = True,
+    compute_fw: bool = True,
+    fw_list: list[str] | None = None,
+    collect_conv_stats: bool = False,
+) -> dict[str, Any]:
+    n_entries = len(items)
+    if n_entries == 0:
+        return {"n_entries": 0, "raw_words": 0, "prose_words": 0}
+
+    raw_words = 0
+    total_orig_chars = 0
+    total_code_chars = 0
+    total_bq_chars = 0
+
+    inline_code_hits = 0
+    fenced_block_hits = 0
+    bullet_hits = 0
+    headings_total = 0
+    headings_x_not_y = 0
+    springboard_hits = 0
+    lyrical_closer_hits = 0
+    meta_tone_hits = 0
+    affirm_open_hits = 0
+    pushback_hits = 0
+
+    cat_smile = 0
+    d_smile = 0
+    fairy_cnt = 0
+    canary_cnt = 0
+    other_emoji_cnt = 0
+
+    entry_raw_words: list[int] = []
+    entry_prose_words: list[int] = []
+
+    all_sent_lens: list[int] = []
+    ge60_sent_lens: list[int] = []
+    ge100_sent_lens: list[int] = []
+
+    all_tokens: list[str] = []
+    token_counts: Counter[str] = Counter()
+
+    spaced_em = 0
+    any_em = 0
+    semicolons = 0
+    colons = 0
+    parens = 0
+    qmarks = 0
+    exclaims = 0
+    ellipses = 0
+
+    let_me_cnt = 0
+    let_me_sent_open = 0
+    lm_verb_classes: Counter[str] = Counter()
+    lm_verb_top: Counter[str] = Counter()
+
+    rather_than_cnt = 0
+    instead_of_cnt = 0
+    x_not_y_cnt = 0
+    axiom_not_cnt = 0
+    formal_1sg_neg_cnt = 0
+    deontic_phrase_cnt = 0
+    have_got_to_cnt = 0
+    haha_cnt = 0
+    ritual_cnt = 0
+    meton_3rd_cnt = 0
+    meton_1st_cnt = 0
+
+    contr_c = 0
+    contr_u = 0
+
+    per_entry_stats: list[tuple[int, int, int, int, int, int, int, int, int]] = []
+    conv_acc: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0, 0, 0])
+    # [pw, 1sg, 1pl, cc, cu, rt, lm, deo_v0, epi_v0]
+
+    for it in items:
+        surf = strip_frontmatter(it["text"])
+        rw = len(RE_RAW_WORD.findall(surf))
+        raw_words += rw
+        entry_raw_words.append(rw)
+
+        inline_code_hits += len(RE_INLINE_CODE.findall(surf))
+        fenced_block_hits += len(RE_FENCED_CODE.findall(surf))
+        bullet_hits += len(RE_LIST_LINE.findall(surf))
+        for hm in RE_HEADING.finditer(surf):
+            headings_total += 1
+            if RE_HEADING_X_NOT_Y.search(hm.group(2)):
+                headings_x_not_y += 1
+
+        cat_smile += len(RE_CAT_SMILE.findall(surf))
+        d_smile += len(RE_D_SMILE.findall(surf))
+        fc = len(RE_FAIRY.findall(surf))
+        cc_e = len(RE_CANARY.findall(surf))
+        fairy_cnt += fc
+        canary_cnt += cc_e
+        other_emoji_cnt += max(0, len(RE_NON_ASCII_EMOJI.findall(surf)) - fc - cc_e)
+
+        prose, cstats = clean_prose(surf)
+        total_orig_chars += cstats["orig_chars"]
+        total_code_chars += cstats["code_chars"]
+        total_bq_chars += cstats["bq_chars"]
+
+        if not prose:
+            entry_prose_words.append(0)
+            continue
+
+        if RE_SPRINGBOARD.search(prose):
+            springboard_hits += 1
+        if RE_META_TONE_PLAN.search(prose):
+            meta_tone_hits += 1
+        if RE_AFFIRM_OPENER.search(prose):
+            affirm_open_hits += 1
+        if RE_PUSHBACK_MARKER.search(prose):
+            pushback_hits += 1
+
+        spaced_em += len(RE_SPACED_EM.findall(prose))
+        any_em += len(RE_ANY_EM.findall(prose))
+        semicolons += prose.count(";")
+        colons += prose.count(":")
+        parens += len(RE_PARENS.findall(prose))
+        qmarks += prose.count("?")
+        exclaims += prose.count("!")
+        ellipses += len(RE_ELLIPSIS.findall(prose))
+
+        lm = len(RE_LET_ME.findall(prose))
+        for vm in RE_LET_ME_VERB.finditer(prose):
+            v = vm.group(1).lower()
+            lm_verb_top[v] += 1
+            lm_verb_classes[_classify_let_me_verb(v)] += 1
+
+        rt = len(RE_RATHER_THAN.findall(prose))
+        io_c = len(RE_INSTEAD_OF.findall(prose))
+        xny = len(RE_X_NOT_Y.findall(prose))
+        axn = len(RE_AXIOM_NOT.findall(prose))
+        fneg = len(RE_FORMAL_1SG_NEG.findall(prose))
+        dp_cnt = len(RE_DEONTIC_PHRASE.findall(prose))
+        have_got_to_cnt += len(RE_HAVE_GOT_TO.findall(prose))
+        haha_cnt += len(RE_HAHA.findall(prose))
+        ritual_cnt += len(RE_RITUAL.findall(prose))
+        meton_3rd_cnt += len(RE_ATTRIBUTION_THIRD.findall(prose))
+        meton_1st_cnt += len(RE_ATTRIBUTION_FIRST.findall(prose))
+
+        let_me_cnt += lm
+        rather_than_cnt += rt
+        instead_of_cnt += io_c
+        x_not_y_cnt += xny
+        axiom_not_cnt += axn
+        formal_1sg_neg_cnt += fneg
+        deontic_phrase_cnt += dp_cnt
+
+        prose_low = prose.lower()
+        e_cc = 0
+        e_cu = 0
+        for _, cp, up in COMPILED_CONTRACTIONS:
+            e_cc += len(cp.findall(prose_low))
+            e_cu += len(up.findall(prose_low))
+        contr_c += e_cc
+        contr_u += e_cu
+
+        toks = RE_WORD.findall(prose_low)
+        pw = len(toks)
+        entry_prose_words.append(pw)
+        all_tokens.extend(toks)
+        token_counts.update(toks)
+
+        sents = split_sentences(prose)
+        for s in sents:
+            if RE_LET_ME_OPEN.search(s):
+                let_me_sent_open += 1
+            sw = len(RE_WORD.findall(s.lower()))
+            if sw > 0:
+                all_sent_lens.append(sw)
+                if rw >= 60:
+                    ge60_sent_lens.append(sw)
+                if rw >= 100:
+                    ge100_sent_lens.append(sw)
+        if sents and rw >= 20:
+            last_sw = len(RE_WORD.findall(sents[-1].lower()))
+            if 1 <= last_sw <= 8:
+                lyrical_closer_hits += 1
+
+        e_1sg = sum(1 for t in toks if t in PRON_1SG)
+        e_1pl = sum(1 for t in toks if t in PRON_1PL)
+        e_deo = sum(1 for t in toks if t in DEONTIC_SINGLE) + dp_cnt
+        e_epi = sum(1 for t in toks if t in EPISTEMIC_WORDS)
+        per_entry_stats.append((pw, e_1sg, e_1pl, e_cc, e_cu, rt, lm, e_deo, e_epi))
+
+        if collect_conv_stats:
+            ca = conv_acc[it["conv"]]
+            ca[0] += pw; ca[1] += e_1sg; ca[2] += e_1pl
+            ca[3] += e_cc; ca[4] += e_cu; ca[5] += rt
+            ca[6] += lm; ca[7] += e_deo; ca[8] += e_epi
+
+    pw_total = len(all_tokens)
+    k_scale = 1000.0 / pw_total if pw_total > 0 else 0.0
+    rk_scale = 1000.0 / raw_words if raw_words > 0 else 0.0
+
+    c_1sg = sum(token_counts[w] for w in PRON_1SG)
+    c_1pl = sum(token_counts[w] for w in PRON_1PL)
+    c_2nd = sum(token_counts[w] for w in PRON_2ND)
+    c_the = token_counts["the"]
+
+    # Modality sensitivity variants
+    c_deontic = sum(token_counts[w] for w in DEONTIC_SINGLE) + deontic_phrase_cnt
+    c_epistemic = sum(token_counts[w] for w in EPISTEMIC_WORDS)
+
+    c_deo_v1 = sum(token_counts[w] for w in DEONTIC_SINGLE_NO_CANNOT) + deontic_phrase_cnt
+    c_epi_v1 = sum(token_counts[w] for w in EPISTEMIC_WORDS_V1)
+
+    c_deo_v2 = sum(token_counts[w] for w in DEONTIC_SINGLE_STRICT) + deontic_phrase_cnt + have_got_to_cnt
+    c_epi_v2 = sum(token_counts[w] for w in EPISTEMIC_WORDS_V2)
+
+    c_warmth = sum(token_counts[w] for w in WARMTH_LEX)
+    c_affect = sum(token_counts[w] for w in AFFECT_LEX)
+
+    c_forensic = sum(token_counts[w] for w in LEX_FORENSIC)
+    c_household = sum(token_counts[w] for w in LEX_HOUSEHOLD_VOCAB)
+    c_botanical = sum(token_counts[w] for w in LEX_BOTANICAL)
+    c_folklore = sum(token_counts[w] for w in LEX_FOLKLORE)
+
+    sorted_ew = sorted(entry_raw_words)
+    stub40 = sum(1 for w in entry_raw_words if w < 40) / n_entries
+    stub50 = sum(1 for w in entry_raw_words if w < 50) / n_entries
+    stub60 = sum(1 for w in entry_raw_words if w < 60) / n_entries
+    sub60 = [w for w in entry_raw_words if w >= 60]
+    sub100 = [w for w in entry_raw_words if w >= 100]
+
+    mattr = compute_mattr(all_tokens, 500) if compute_richness else None
+    mtld = compute_mtld(all_tokens, 0.72) if compute_richness else None
+
+    mean_wlen = sum(len(t) for t in all_tokens) / pw_total if pw_total > 0 else 0.0
+    pct_long_w = 100.0 * sum(1 for t in all_tokens if len(t) >= 7) / pw_total if pw_total > 0 else 0.0
+
+    unspaced_em = max(0, any_em - spaced_em)
+    contr_tot = contr_c + contr_u
+    lm_verb_total = sum(lm_verb_classes.values())
+
+    res: dict[str, Any] = {
+        "n_entries": n_entries,
+        "raw_words": raw_words,
+        "prose_words": pw_total,
+        "orig_chars": total_orig_chars,
+        "pct_code_chars": round(100.0 * total_code_chars / total_orig_chars, 2) if total_orig_chars else 0.0,
+        "pct_bq_chars": round(100.0 * total_bq_chars / total_orig_chars, 2) if total_orig_chars else 0.0,
+        "entry_len": {
+            "mean_raw_w": round(statistics.mean(entry_raw_words), 2),
+            "median_raw_w": round(statistics.median(sorted_ew), 2),
+            "p90_raw_w": sorted_ew[int(0.9 * (len(sorted_ew) - 1))],
+            "stub_lt40_pct": round(100.0 * stub40, 2),
+            "stub_lt50_pct": round(100.0 * stub50, 2),
+            "stub_lt60_pct": round(100.0 * stub60, 2),
+            "sub_ge60_n": len(sub60),
+            "sub_ge60_median_w": round(statistics.median(sub60), 2) if sub60 else None,
+            "sub_ge100_n": len(sub100),
+            "sub_ge100_median_w": round(statistics.median(sub100), 2) if sub100 else None,
+        },
+        "sentences": {
+            "n_sents": len(all_sent_lens),
+            "mean_w": round(statistics.mean(all_sent_lens), 2) if all_sent_lens else None,
+            "median_w": round(statistics.median(all_sent_lens), 2) if all_sent_lens else None,
+            "ge60_n_sents": len(ge60_sent_lens),
+            "ge60_mean_w": round(statistics.mean(ge60_sent_lens), 2) if ge60_sent_lens else None,
+            "ge100_n_sents": len(ge100_sent_lens),
+            "ge100_mean_w": round(statistics.mean(ge100_sent_lens), 2) if ge100_sent_lens else None,
+        },
+        "punctuation_per_1k_prose": {
+            "spaced_em": round(spaced_em * k_scale, 3),
+            "unspaced_em": round(unspaced_em * k_scale, 3),
+            "total_em": round(any_em * k_scale, 3),
+            "pct_unspaced_em": round(100.0 * unspaced_em / any_em, 2) if any_em else 0.0,
+            "semicolons": round(semicolons * k_scale, 3),
+            "colons": round(colons * k_scale, 3),
+            "parens": round(parens * k_scale, 3),
+            "qmarks": round(qmarks * k_scale, 3),
+            "exclaims": round(exclaims * k_scale, 3),
+            "exclaims_count": exclaims,
+            "ellipses": round(ellipses * k_scale, 3),
+        },
+        "surface_per_1k_raw": {
+            "inline_code": round(inline_code_hits * rk_scale, 3),
+            "fenced_blocks": fenced_block_hits,
+            "bullets": round(bullet_hits * rk_scale, 3),
+            "headings_total": headings_total,
+            "headings_x_not_y": headings_x_not_y,
+            "headings_x_not_y_pct": round(100.0 * headings_x_not_y / headings_total, 2) if headings_total else 0.0,
+            "cat_3_count": cat_smile,
+            "cat_3_per_1k": round(cat_smile * rk_scale, 3),
+            "d_smile_count": d_smile,
+            "fairy_count": fairy_cnt,
+            "fairy_per_1k": round(fairy_cnt * rk_scale, 3),
+            "canary_count": canary_cnt,
+            "canary_per_1k": round(canary_cnt * rk_scale, 3),
+            "other_emoji_count": other_emoji_cnt,
+        },
+        "pronouns_per_1k": {
+            "1sg": round(c_1sg * k_scale, 3),
+            "1pl": round(c_1pl * k_scale, 3),
+            "2nd": round(c_2nd * k_scale, 3),
+            "the": round(c_the * k_scale, 3),
+            "we_to_i_ratio": round(c_1pl / c_1sg, 4) if c_1sg else None,
+            "juniper_self_ref": round(token_counts["juniper"] * k_scale, 3),
+            "juniper_count": token_counts["juniper"],
+            "puck_self_ref": round(token_counts["puck"] * k_scale, 3),
+            "puck_count": token_counts["puck"],
+            "slork_self_ref": round(token_counts["slork"] * k_scale, 3),
+            "slork_count": token_counts["slork"],
+        },
+        "contractions": {
+            "contracted": contr_c,
+            "uncontracted": contr_u,
+            "ratio": round(contr_c / contr_tot, 4) if contr_tot else None,
+            "formal_1sg_neg_per_1k": round(formal_1sg_neg_cnt * k_scale, 3),
+            "formal_1sg_neg_count": formal_1sg_neg_cnt,
+        },
+        "modality_discourse_per_1k": {
+            "let_me": round(let_me_cnt * k_scale, 3),
+            "let_me_count": let_me_cnt,
+            "let_me_sent_open_pct": round(100.0 * let_me_sent_open / len(all_sent_lens), 2) if all_sent_lens else 0.0,
+            "deontic": round(c_deontic * k_scale, 3),
+            "epistemic": round(c_epistemic * k_scale, 3),
+            "deontic_epistemic_ratio": round(c_deontic / c_epistemic, 3) if c_epistemic else None,
+            "rather_than": round(rather_than_cnt * k_scale, 3),
+            "rather_than_count": rather_than_cnt,
+            "instead_of": round(instead_of_cnt * k_scale, 3),
+            "x_not_y": round(x_not_y_cnt * k_scale, 3),
+            "axiom_not": round(axiom_not_cnt * k_scale, 3),
+            "springboard_pct": round(100.0 * springboard_hits / n_entries, 2),
+            "lyrical_closer_pct": round(100.0 * lyrical_closer_hits / n_entries, 2),
+            "meta_tone_plan_per_1k_entries": round(1000.0 * meta_tone_hits / n_entries, 2),
+            "affirm_open_pct": round(100.0 * affirm_open_hits / n_entries, 2),
+            "pushback_pct": round(100.0 * pushback_hits / n_entries, 2),
+        },
+        "modality_sensitivity": {
+            "v0_orig": {
+                "deontic": round(c_deontic * k_scale, 3),
+                "epistemic": round(c_epistemic * k_scale, 3),
+                "ratio": round(c_deontic / c_epistemic, 3) if c_epistemic else None,
+            },
+            "v1_minimal": {
+                "deontic": round(c_deo_v1 * k_scale, 3),
+                "epistemic": round(c_epi_v1 * k_scale, 3),
+                "ratio": round(c_deo_v1 / c_epi_v1, 3) if c_epi_v1 else None,
+            },
+            "v2_strict": {
+                "deontic": round(c_deo_v2 * k_scale, 3),
+                "epistemic": round(c_epi_v2 * k_scale, 3),
+                "ratio": round(c_deo_v2 / c_epi_v2, 3) if c_epi_v2 else None,
+            },
+        },
+        "let_me_verbs": {
+            "total_matched": lm_verb_total,
+            "counts": dict(lm_verb_classes),
+            "shares_pct": {
+                cls: round(100.0 * lm_verb_classes[cls] / lm_verb_total, 1) if lm_verb_total else 0.0
+                for cls in ("investigative_read", "action_exec", "cognitive_delib", "other_social")
+            },
+            "per_1k_prose": {
+                cls: round(lm_verb_classes[cls] * k_scale, 3)
+                for cls in ("investigative_read", "action_exec", "cognitive_delib", "other_social")
+            },
+            "top_10_verbs": [{"verb": v, "count": c} for v, c in lm_verb_top.most_common(10)],
+        },
+        "richness": {
+            "mattr_500": round(mattr, 4) if mattr is not None else None,
+            "mtld": round(mtld, 2) if mtld is not None else None,
+            "mean_word_len": round(mean_wlen, 3),
+            "pct_long_words_ge7": round(pct_long_w, 2),
+        },
+        "affect_metaphor_per_1k": {
+            "warmth_lex": round(c_warmth * k_scale, 3),
+            "affect_lex": round(c_affect * k_scale, 3),
+            "haha": round(haha_cnt * k_scale, 3),
+            "rituals": round(ritual_cnt * k_scale, 3),
+            "rituals_count": ritual_cnt,
+            "forensic": round(c_forensic * k_scale, 3),
+            "household_vocab": round(c_household * k_scale, 3),
+            "domestic": round(c_household * k_scale, 3),
+            "botanical": round(c_botanical * k_scale, 3),
+            "folklore": round(c_folklore * k_scale, 3),
+            "attribution_3rd": round(meton_3rd_cnt * k_scale, 3),
+            "attribution_3rd_count": meton_3rd_cnt,
+            "attribution_1st": round(meton_1st_cnt * k_scale, 3),
+        },
+    }
+
+    if compute_fw and fw_list is not None:
+        res["_fw_vec"] = [token_counts[w] * k_scale for w in fw_list]
+    res["_token_counts"] = token_counts
+    res["_per_entry"] = per_entry_stats
+    if collect_conv_stats:
+        res["_conv_stats"] = dict(conv_acc)
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Bootstrap CIs & Conversation-Level Statistical Tests
+# ---------------------------------------------------------------------------
+
+def bootstrap_cis(
+    per_entry: list[tuple[int, int, int, int, int, int, int, int, int]],
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, list[float]]:
+    if len(per_entry) < 5:
+        return {}
+    rng = random.Random(seed)
+    n = len(per_entry)
+    keys = ["1sg_1k", "1pl_1k", "contr_ratio", "rather_than_1k", "let_me_1k", "deontic_1k", "epistemic_1k", "deo_epi_ratio"]
+    vals: dict[str, list[float]] = {k: [] for k in keys}
+    for _ in range(n_boot):
+        pw = s1 = s2 = cc = cu = rt = lm = deo = epi = 0
+        for _j in range(n):
+            row = per_entry[rng.randrange(n)]
+            pw += row[0]; s1 += row[1]; s2 += row[2]
+            cc += row[3]; cu += row[4]; rt += row[5]
+            lm += row[6]; deo += row[7]; epi += row[8]
+        if pw == 0:
+            continue
+        ks = 1000.0 / pw
+        vals["1sg_1k"].append(s1 * ks)
+        vals["1pl_1k"].append(s2 * ks)
+        if cc + cu > 0:
+            vals["contr_ratio"].append(cc / (cc + cu))
+        vals["rather_than_1k"].append(rt * ks)
+        vals["let_me_1k"].append(lm * ks)
+        vals["deontic_1k"].append(deo * ks)
+        vals["epistemic_1k"].append(epi * ks)
+        if epi > 0:
+            vals["deo_epi_ratio"].append(deo / epi)
+    out = {}
+    for k, arr in vals.items():
+        if not arr:
+            continue
+        arr.sort()
+        lo = arr[int(0.025 * len(arr))]
+        hi = arr[int(0.975 * len(arr))]
+        out[k] = [round(lo, 4), round(hi, 4)]
+    return out
+
+
+def two_prop_z(c1: float, n1: float, c2: float, n2: float) -> float | None:
+    if n1 <= 0 or n2 <= 0:
+        return None
+    p1 = c1 / n1
+    p2 = c2 / n2
+    p = (c1 + c2) / (n1 + n2)
+    denom = math.sqrt(p * (1.0 - p) * (1.0 / n1 + 1.0 / n2)) if 0 < p < 1 else 0.0
+    if denom == 0:
+        return None
+    return round((p1 - p2) / denom, 2)
+
+
+def conv_cluster_bootstrap_diff(
+    conv_a: list[tuple[int, int]],
+    conv_b: list[tuple[int, int]],
+    scale: float = 1000.0,
+    n_boot: int = 5000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Resample conversations with replacement in each arm; return point diff, 95% CI, two-sided boot p."""
+    na, nb = len(conv_a), len(conv_b)
+    sum_na, sum_da = sum(x for x, _ in conv_a), sum(d for _, d in conv_a)
+    sum_nb, sum_db = sum(x for x, _ in conv_b), sum(d for _, d in conv_b)
+    if na == 0 or nb == 0 or sum_da == 0 or sum_db == 0:
+        return {"n_conv_a": na, "n_conv_b": nb, "error": "empty_arm"}
+    pa = scale * sum_na / sum_da
+    pb = scale * sum_nb / sum_db
+    diff_obs = pa - pb
+    rng = random.Random(seed)
+    diffs: list[float] = []
+    for _ in range(n_boot):
+        xa = da = xb = db = 0
+        for _i in range(na):
+            x, d = conv_a[rng.randrange(na)]
+            xa += x; da += d
+        for _j in range(nb):
+            x, d = conv_b[rng.randrange(nb)]
+            xb += x; db += d
+        if da == 0 or db == 0:
+            continue
+        diffs.append(scale * xa / da - scale * xb / db)
+    diffs.sort()
+    lo = diffs[int(0.025 * len(diffs))]
+    hi = diffs[int(0.975 * len(diffs))]
+    p_pos = sum(1 for v in diffs if v >= 0) / len(diffs)
+    p_neg = sum(1 for v in diffs if v <= 0) / len(diffs)
+    boot_p = min(1.0, 2.0 * min(p_pos, p_neg))
+    return {
+        "n_conv_a": na,
+        "n_conv_b": nb,
+        "point_a": round(pa, 4),
+        "point_b": round(pb, 4),
+        "diff": round(diff_obs, 4),
+        "ci95": [round(lo, 4), round(hi, 4)],
+        "boot_p_two_sided": round(boot_p, 4),
+    }
+
+
+def mann_whitney_u_test(rates_a: list[float], rates_b: list[float]) -> dict[str, Any]:
+    """Two-sided Mann-Whitney U test: exact DP when n_a+n_b <= 30 without ties, else tie-corrected normal."""
+    na, nb = len(rates_a), len(rates_b)
+    if na < 2 or nb < 2:
+        return {"n_a": na, "n_b": nb, "p_two_sided": None}
+
+    combined = [(v, 0) for v in rates_a] + [(v, 1) for v in rates_b]
+    combined.sort(key=lambda x: x[0])
+    n = na + nb
+    ranks_a = 0.0
+    tie_corr = 0.0
+    has_ties = False
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and combined[j][0] == combined[i][0]:
+            j += 1
+        t = j - i
+        if t > 1:
+            has_ties = True
+            tie_corr += t * (t * t - 1)
+        avg_rank = (i + 1 + j) / 2.0
+        for k in range(i, j):
+            if combined[k][1] == 0:
+                ranks_a += avg_rank
+        i = j
+
+    u_a = ranks_a - na * (na + 1) / 2.0
+    u_b = na * nb - u_a
+    u_min = min(u_a, u_b)
+
+    exact = False
+    if n <= 30 and not has_ties:
+        exact = True
+        max_u = na * nb
+        # dp[k][u] = number of ways to choose k items from n with sum of inversions <= u?
+        # Standard subset-sum DP on ranks 1..n: rank sum R_a ranges from na*(na+1)/2 to na*(2n-na+1)/2
+        target_sum = int(round(u_min))
+        dp: list[dict[int, int]] = [defaultdict(int) for _ in range(na + 1)]
+        dp[0][0] = 1
+        for pos in range(n):
+            # contribution to U_a if chosen at 0-indexed pos: (pos - already_chosen)
+            for k in range(min(na - 1, pos), -1, -1):
+                inv_add = pos - k
+                for u_val, cnt in list(dp[k].items()):
+                    dp[k + 1][u_val + inv_add] += cnt
+        total_ways = math.comb(n, na)
+        le_ways = sum(cnt for u_val, cnt in dp[na].items() if u_val <= target_sum)
+        p_val = min(1.0, 2.0 * le_ways / total_ways)
+    else:
+        mu = na * nb / 2.0
+        denom_t = n * (n - 1)
+        var = (na * nb / 12.0) * ((n + 1) - (tie_corr / denom_t if denom_t > 0 else 0.0))
+        if var <= 0:
+            p_val = 1.0
+        else:
+            z = max(0.0, abs(u_min - mu) - 0.5) / math.sqrt(var)
+            p_val = math.erfc(z / math.sqrt(2.0))
+
+    sa = sorted(rates_a)
+    sb = sorted(rates_b)
+    return {
+        "n_a": na,
+        "n_b": nb,
+        "median_a": round(statistics.median(sa), 4),
+        "iqr_a": [round(sa[len(sa) // 4], 4), round(sa[(3 * len(sa)) // 4], 4)],
+        "median_b": round(statistics.median(sb), 4),
+        "iqr_b": [round(sb[len(sb) // 4], 4), round(sb[(3 * len(sb)) // 4], 4)],
+        "u_min": round(u_min, 2),
+        "p_two_sided": round(p_val, 4),
+        "method": "exact" if exact else "normal_tie_corrected",
+    }
+
+
+def run_conv_contrast(
+    stats_a: dict[str, list[int]],
+    stats_b: dict[str, list[int]],
+    num_idx: int,
+    den_idx: int,
+    scale: float,
+    min_den: int,
+) -> dict[str, Any]:
+    """Run conversation-cluster bootstrap (all convs) + Mann-Whitney (convs >= min_den)."""
+    pairs_a = [(v[num_idx], v[den_idx]) for v in stats_a.values() if v[den_idx] > 0]
+    pairs_b = [(v[num_idx], v[den_idx]) for v in stats_b.values() if v[den_idx] > 0]
+    if num_idx == 3 and den_idx == 4:
+        # Contraction ratio: num=cc, den=cc+cu
+        pairs_a = [(v[3], v[3] + v[4]) for v in stats_a.values() if (v[3] + v[4]) > 0]
+        pairs_b = [(v[3], v[3] + v[4]) for v in stats_b.values() if (v[3] + v[4]) > 0]
+    elif num_idx == 7 and den_idx == 8:
+        # Deo:Epi ratio: num=deo, den=epi
+        pairs_a = [(v[7], v[8]) for v in stats_a.values() if v[8] > 0]
+        pairs_b = [(v[7], v[8]) for v in stats_b.values() if v[8] > 0]
+
+    boot = conv_cluster_bootstrap_diff(pairs_a, pairs_b, scale=scale)
+
+    # For MWU, filter by prose_words (index 0) >= min_den
+    if num_idx == 3 and den_idx == 4:
+        ra = [v[3] / (v[3] + v[4]) for v in stats_a.values() if v[0] >= min_den and (v[3] + v[4]) > 0]
+        rb = [v[3] / (v[3] + v[4]) for v in stats_b.values() if v[0] >= min_den and (v[3] + v[4]) > 0]
+    elif num_idx == 7 and den_idx == 8:
+        ra = [v[7] / v[8] for v in stats_a.values() if v[0] >= min_den and v[8] > 0]
+        rb = [v[7] / v[8] for v in stats_b.values() if v[0] >= min_den and v[8] > 0]
+    else:
+        ra = [scale * v[num_idx] / v[0] for v in stats_a.values() if v[0] >= min_den]
+        rb = [scale * v[num_idx] / v[0] for v in stats_b.values() if v[0] >= min_den]
+
+    mwu = mann_whitney_u_test(ra, rb)
+    return {"cluster_bootstrap": boot, "mann_whitney": mwu, "mwu_min_prose_w": min_den}
+
+
+# ---------------------------------------------------------------------------
+# Keyness (Dunning G^2 & Monroe Log-Odds Dirichlet)
+# ---------------------------------------------------------------------------
+
+def compute_keyness(
+    c_a: Counter[str], n_a: int,
+    c_b: Counter[str], n_b: int,
+    top_n: int = 20,
+    min_count: int = 5,
+) -> dict[str, list[dict[str, Any]]]:
+    vocab = [w for w in (set(c_a) | set(c_b)) if (c_a[w] + c_b[w]) >= min_count and len(w) >= 2]
+    total_bg = n_a + n_b
+    rows_a = []
+    rows_b = []
+    alpha_0 = 500.0
+    for w in vocab:
+        a = c_a[w]
+        b = c_b[w]
+        e_a = n_a * (a + b) / total_bg
+        e_b = n_b * (a + b) / total_bg
+        g2 = 0.0
+        if a > 0 and e_a > 0:
+            g2 += 2.0 * a * math.log(a / e_a)
+        if b > 0 and e_b > 0:
+            g2 += 2.0 * b * math.log(b / e_b)
+        alpha_w = alpha_0 * ((a + b) / total_bg)
+        num_a = a + alpha_w
+        den_a = n_a + alpha_0 - num_a
+        num_b = b + alpha_w
+        den_b = n_b + alpha_0 - num_b
+        if num_a <= 0 or den_a <= 0 or num_b <= 0 or den_b <= 0:
+            continue
+        delta = math.log(num_a / den_a) - math.log(num_b / den_b)
+        var = (1.0 / num_a) + (1.0 / num_b)
+        z = delta / math.sqrt(var)
+        item = {
+            "word": w,
+            "count_a": a,
+            "rate_a_1k": round(1000.0 * a / n_a, 3),
+            "count_b": b,
+            "rate_b_1k": round(1000.0 * b / n_b, 3),
+            "g2": round(g2, 1),
+            "log_odds_z": round(z, 2),
+        }
+        if z > 0:
+            rows_a.append(item)
+        else:
+            rows_b.append(item)
+    rows_a.sort(key=lambda x: x["log_odds_z"], reverse=True)
+    rows_b.sort(key=lambda x: x["log_odds_z"])
+    return {"top_a": rows_a[:top_n], "top_b": rows_b[:top_n]}
+
+
+# ---------------------------------------------------------------------------
+# Stylometry: Disjoint PCA/Delta, 5k Equal-Size Chunks, Blind Classification
+# ---------------------------------------------------------------------------
+
+def _zscore_vectors(
+    fw_vectors: dict[str, list[float]],
+    names_for_basis: list[str],
+) -> tuple[dict[str, list[float]], list[float], list[float]]:
+    dim = len(next(iter(fw_vectors.values())))
+    means = []
+    stds = []
+    for j in range(dim):
+        col = [fw_vectors[nm][j] for nm in names_for_basis]
+        mu = statistics.mean(col)
+        sd = statistics.stdev(col) if len(col) > 1 else 1.0
+        means.append(mu)
+        stds.append(sd if sd > 1e-9 else 1.0)
+    zvecs = {
+        nm: [(fw_vectors[nm][j] - means[j]) / stds[j] for j in range(dim)]
+        for nm in fw_vectors
+    }
+    return zvecs, means, stds
+
+
+def _burrows_and_cosine(za: list[float], zb: list[float]) -> tuple[float, float]:
+    dim = len(za)
+    bd = sum(abs(x - y) for x, y in zip(za, zb)) / dim
+    na = math.sqrt(sum(x * x for x in za)) or 1.0
+    nb = math.sqrt(sum(x * x for x in zb)) or 1.0
+    cd = 1.0 - (sum(x * y for x, y in zip(za, zb)) / (na * nb))
+    return bd, cd
+
+
+def stylometry_suite(
+    fw_vectors: dict[str, list[float]],
+    names_for_basis: list[str],
+) -> dict[str, Any]:
+    names = sorted(fw_vectors.keys())
+    dim = len(next(iter(fw_vectors.values())))
+    zvecs, _, _ = _zscore_vectors(fw_vectors, names_for_basis)
+
+    burrows: dict[str, dict[str, float]] = {a: {} for a in names}
+    cosine_d: dict[str, dict[str, float]] = {a: {} for a in names}
+    for a in names:
+        za = zvecs[a]
+        for b in names:
+            bd, cd = _burrows_and_cosine(za, zvecs[b])
+            burrows[a][b] = round(bd, 4)
+            cosine_d[a][b] = round(cd, 4)
+
+    nn_burrows = {}
+    nn_cosine = {}
+    for a in names:
+        others_b = sorted((burrows[a][b], b) for b in names if b != a)
+        others_c = sorted((cosine_d[a][b], b) for b in names if b != a)
+        nn_burrows[a] = [{"stratum": b, "dist": d} for d, b in others_b[:3]]
+        nn_cosine[a] = [{"stratum": b, "dist": d} for d, b in others_c[:3]]
+
+    z_mat = [zvecs[nm] for nm in names]
+    n_obs = len(names)
+    col_means = [sum(z_mat[i][j] for i in range(n_obs)) / n_obs for j in range(dim)]
+    centered = [[z_mat[i][j] - col_means[j] for j in range(dim)] for i in range(n_obs)]
+    cov = [[0.0] * dim for _ in range(dim)]
+    for i in range(n_obs):
+        row = centered[i]
+        for j in range(dim):
+            rj = row[j]
+            for k in range(j, dim):
+                cov[j][k] += rj * row[k]
+    for j in range(dim):
+        for k in range(j, dim):
+            cov[j][k] /= max(1, n_obs - 1)
+            cov[k][j] = cov[j][k]
+    total_var = sum(cov[j][j] for j in range(dim)) or 1.0
+
+    def power_iter(mat: list[list[float]], iters: int = 200) -> tuple[float, list[float]]:
+        v = [1.0 / math.sqrt(dim)] * dim
+        for _ in range(iters):
+            nv = [sum(mat[r][c] * v[c] for c in range(dim)) for r in range(dim)]
+            norm = math.sqrt(sum(x * x for x in nv)) or 1.0
+            v = [x / norm for x in nv]
+        lam = sum(v[r] * sum(mat[r][c] * v[c] for c in range(dim)) for r in range(dim))
+        return lam, v
+
+    lam1, pc1 = power_iter(cov)
+    cov2 = [[cov[r][c] - lam1 * pc1[r] * pc1[c] for c in range(dim)] for r in range(dim)]
+    lam2, pc2 = power_iter(cov2)
+
+    pca_coords = {}
+    for idx, nm in enumerate(names):
+        row = centered[idx]
+        x = sum(row[j] * pc1[j] for j in range(dim))
+        y = sum(row[j] * pc2[j] for j in range(dim))
+        pca_coords[nm] = {"pc1": round(x, 3), "pc2": round(y, 3)}
+
+    clusters: list[tuple[list[str], str]] = [([nm], nm) for nm in names]
+    merges = []
+    while len(clusters) > 1:
+        best_d = 1e9
+        best_ij = (0, 1)
+        for i in range(len(clusters)):
+            for j in range(i + 1, len(clusters)):
+                c1, _ = clusters[i]
+                c2, _ = clusters[j]
+                d = sum(burrows[a][b] for a in c1 for b in c2) / (len(c1) * len(c2))
+                if d < best_d:
+                    best_d = d
+                    best_ij = (i, j)
+        i, j = best_ij
+        c1, l1 = clusters[i]
+        c2, l2 = clusters[j]
+        merged = c1 + c2
+        merges.append({"step": len(merges) + 1, "dist": round(best_d, 4), "left": c1, "right": c2})
+        clusters = [clusters[k] for k in range(len(clusters)) if k not in (i, j)]
+        clusters.append((merged, f"({l1} + {l2})"))
+
+    return {
+        "n_strata": len(names),
+        "strata_included": names,
+        "basis_strata": names_for_basis,
+        "burrows_delta": burrows,
+        "cosine_delta": cosine_d,
+        "nn_burrows": nn_burrows,
+        "nn_cosine": nn_cosine,
+        "pca": {
+            "pc1_var_pct": round(100.0 * lam1 / total_var, 2),
+            "pc2_var_pct": round(100.0 * lam2 / total_var, 2),
+            "coords": pca_coords,
+        },
+        "hierarchical_merges_burrows": merges,
+    }
+
+
+def _extract_prose_tokens(items: list[dict[str, Any]]) -> list[str]:
+    toks: list[str] = []
+    for it in items:
+        prose, _ = clean_prose(strip_frontmatter(it["text"]))
+        if prose:
+            toks.extend(RE_WORD.findall(prose.lower()))
+    return toks
+
+
+def _fw_vec_from_tokens(toks: list[str], fw_list: list[str]) -> list[float]:
+    n = len(toks) or 1
+    c = Counter(toks)
+    k = 1000.0 / n
+    return [c[w] * k for w in fw_list]
+
+
+def compute_chunk_stylometry(
+    strata: dict[str, list[dict[str, Any]]],
+    target_names: list[str],
+    fw_list: list[str],
+    chunk_size: int = 5000,
+) -> dict[str, Any]:
+    """Slice strata into disjoint 5k-word chunks to measure within-stratum noise & between-stratum distances."""
+    chunks: dict[str, list[list[float]]] = {}
+    all_vecs: dict[str, list[float]] = {}
+    basis_keys: list[str] = []
+
+    for nm in target_names:
+        toks = _extract_prose_tokens(strata.get(nm, []))
+        n_chunks = len(toks) // chunk_size
+        if n_chunks < 2:
+            continue
+        chunks[nm] = []
+        for i in range(n_chunks):
+            sub = toks[i * chunk_size:(i + 1) * chunk_size]
+            vec = _fw_vec_from_tokens(sub, fw_list)
+            key = f"{nm}__c{i}"
+            chunks[nm].append(vec)
+            all_vecs[key] = vec
+            basis_keys.append(key)
+
+    if not all_vecs:
+        return {}
+    zvecs, _, _ = _zscore_vectors(all_vecs, basis_keys)
+
+    def _summarize_dists(pairs: list[tuple[float, float]]) -> dict[str, Any]:
+        bs = sorted(p[0] for p in pairs)
+        cs = sorted(p[1] for p in pairs)
+        return {
+            "n_pairs": len(pairs),
+            "burrows_median": round(statistics.median(bs), 4),
+            "burrows_iqr": [round(bs[len(bs) // 4], 4), round(bs[(3 * len(bs)) // 4], 4)],
+            "cosine_median": round(statistics.median(cs), 4),
+            "cosine_iqr": [round(cs[len(cs) // 4], 4), round(cs[(3 * len(cs)) // 4], 4)],
+        }
+
+    within_noise = {}
+    for nm, vecs in chunks.items():
+        pairs = []
+        for i in range(len(vecs)):
+            for j in range(i + 1, len(vecs)):
+                pairs.append(_burrows_and_cosine(zvecs[f"{nm}__c{i}"], zvecs[f"{nm}__c{j}"]))
+        within_noise[nm] = {"n_chunks": len(vecs), **_summarize_dists(pairs)}
+
+    compare_pairs = [
+        ("j_all_thinking_raw", "s_desk_qwen38_all_preexp_thinking"),
+        ("s_all_glm53f_thinking", "s_desk_qwen38_all_preexp_thinking"),
+        ("j_all_thinking_raw", "p_era6_qwen38_thinking"),
+        ("p_era5_glm53f_clean_thinking", "p_era6_qwen38_thinking"),
+        ("p_era5_glm53f_clean_thinking", "s_all_glm53f_thinking"),
+        ("s_all_glm53f_outward", "s_desk_qwen38_all_preexp_outward"),
+        ("j_all_outward", "s_desk_qwen38_all_preexp_outward"),
+        ("p_era5_glm53f_clean_outward", "p_era6_qwen38_outward"),
+        ("p_era5_glm53f_clean_outward", "s_all_glm53f_outward"),
+        ("j_all_outward", "p_era6_qwen38_outward"),
+        ("j_all_outward", "p_era5_glm53f_clean_outward"),
+        ("s_mem_all_prose", "p_mem_all_prose"),
+        ("s_mem_all_prose", "j_mem_all_prose"),
+    ]
+    between = {}
+    for a, b in compare_pairs:
+        if a not in chunks or b not in chunks:
+            continue
+        pairs = []
+        for i in range(len(chunks[a])):
+            for j in range(len(chunks[b])):
+                pairs.append(_burrows_and_cosine(zvecs[f"{a}__c{i}"], zvecs[f"{b}__c{j}"]))
+        between[f"{a}__vs__{b}"] = _summarize_dists(pairs)
+
+    return {
+        "chunk_size_words": chunk_size,
+        "within_stratum_noise": within_noise,
+        "between_strata": between,
+    }
+
+
+def _build_conv_windows(
+    items: list[dict[str, Any]],
+    fw_list: list[str],
+    window_words: int = 1000,
+) -> list[dict[str, Any]]:
+    """Build disjoint 1k-word windows grouped strictly within single conversations."""
+    by_conv: dict[str, list[str]] = defaultdict(list)
+    for it in items:
+        prose, _ = clean_prose(strip_frontmatter(it["text"]))
+        if prose:
+            by_conv[it["conv"]].extend(RE_WORD.findall(prose.lower()))
+    windows = []
+    for conv, toks in sorted(by_conv.items()):
+        n_win = len(toks) // window_words
+        for i in range(n_win):
+            sub = toks[i * window_words:(i + 1) * window_words]
+            windows.append({"conv": conv, "vec": _fw_vec_from_tokens(sub, fw_list)})
+    return windows
+
+
+def _eval_centroid_classifier(
+    train_data: list[tuple[str, list[float]]],
+    test_data: list[tuple[str, list[float]]],
+    classes: list[str],
+) -> dict[str, Any]:
+    """Z-score on train set only, then classify test set by Cosine Delta & Burrows' Delta centroids."""
+    dim = len(train_data[0][1])
+    means = []
+    stds = []
+    for j in range(dim):
+        col = [v[j] for _, v in train_data]
+        mu = statistics.mean(col)
+        sd = statistics.stdev(col) if len(col) > 1 else 1.0
+        means.append(mu)
+        stds.append(sd if sd > 1e-9 else 1.0)
+
+    def _z(v: list[float]) -> list[float]:
+        return [(v[j] - means[j]) / stds[j] for j in range(dim)]
+
+    centroids: dict[str, list[float]] = {}
+    for cls in classes:
+        vecs = [_z(v) for c, v in train_data if c == cls]
+        centroids[cls] = [sum(v[j] for v in vecs) / len(vecs) for j in range(dim)]
+
+    def _score(metric: str) -> dict[str, Any]:
+        conf: dict[str, dict[str, int]] = {c: {c2: 0 for c2 in classes} for c in classes}
+        correct = 0
+        for true_c, v in test_data:
+            zv = _z(v)
+            best_c = min(
+                classes,
+                key=lambda c: _burrows_and_cosine(zv, centroids[c])[1 if metric == "cosine" else 0],
+            )
+            conf[true_c][best_c] += 1
+            if best_c == true_c:
+                correct += 1
+        acc = correct / len(test_data) if test_data else 0.0
+        f1s = []
+        for c in classes:
+            tp = conf[c][c]
+            fp = sum(conf[other][c] for other in classes if other != c)
+            fn = sum(conf[c][other] for other in classes if other != c)
+            prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            f1s.append((2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0)
+        return {
+            "accuracy": round(acc, 4),
+            "macro_f1": round(statistics.mean(f1s), 4),
+            "n_test": len(test_data),
+            "n_train": len(train_data),
+            "confusion": conf,
+        }
+
+    return {"cosine_centroid": _score("cosine"), "burrows_centroid": _score("burrows")}
+
+
+def _conv_grouped_kfold_cv(
+    labeled_windows: dict[str, list[dict[str, Any]]],
+    classes: list[str],
+    k_folds: int = 5,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Conversation-grouped k-fold CV (falls back to min conv count across classes)."""
+    rng = random.Random(seed)
+    conv_groups: dict[str, list[tuple[str, list[dict[str, Any]]]]] = {}
+    for cls in classes:
+        by_c: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for w in labeled_windows[cls]:
+            by_c[w["conv"]].append(w)
+        items = list(by_c.items())
+        rng.shuffle(items)
+        conv_groups[cls] = items
+
+    effective_k = min([k_folds] + [len(conv_groups[c]) for c in classes])
+    if effective_k < 2:
+        return {"error": "insufficient_conversations"}
+
+    all_preds_cos: list[tuple[str, str]] = []
+    all_preds_bur: list[tuple[str, str]] = []
+    total_test = 0
+
+    for fold in range(effective_k):
+        train_data: list[tuple[str, list[float]]] = []
+        test_data: list[tuple[str, list[float]]] = []
+        for cls in classes:
+            groups = conv_groups[cls]
+            for idx, (_, wins) in enumerate(groups):
+                target = test_data if (idx % effective_k == fold) else train_data
+                for w in wins:
+                    target.append((cls, w["vec"]))
+        if not train_data or not test_data:
+            continue
+        total_test += len(test_data)
+        # Compute fold predictions directly
+        dim = len(train_data[0][1])
+        means = [statistics.mean([v[j] for _, v in train_data]) for j in range(dim)]
+        stds = [
+            (sd if (sd := statistics.stdev([v[j] for _, v in train_data])) > 1e-9 else 1.0)
+            for j in range(dim)
+        ]
+        def _z(v: list[float]) -> list[float]:
+            return [(v[j] - means[j]) / stds[j] for j in range(dim)]
+        centroids = {}
+        for cls in classes:
+            vecs = [_z(v) for c, v in train_data if c == cls]
+            centroids[cls] = [sum(v[j] for v in vecs) / len(vecs) for j in range(dim)]
+        for true_c, v in test_data:
+            zv = _z(v)
+            best_cos = min(classes, key=lambda c: _burrows_and_cosine(zv, centroids[c])[1])
+            best_bur = min(classes, key=lambda c: _burrows_and_cosine(zv, centroids[c])[0])
+            all_preds_cos.append((true_c, best_cos))
+            all_preds_bur.append((true_c, best_bur))
+
+    def _agg(preds: list[tuple[str, str]]) -> dict[str, Any]:
+        conf: dict[str, dict[str, int]] = {c: {c2: 0 for c2 in classes} for c in classes}
+        correct = 0
+        for tc, pc in preds:
+            conf[tc][pc] += 1
+            if tc == pc:
+                correct += 1
+        acc = correct / len(preds) if preds else 0.0
+        f1s = []
+        for c in classes:
+            tp = conf[c][c]
+            fp = sum(conf[o][c] for o in classes if o != c)
+            fn = sum(conf[c][o] for o in classes if o != c)
+            p = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            r = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+            f1s.append((2 * p * r / (p + r)) if (p + r) > 0 else 0.0)
+        return {
+            "accuracy": round(acc, 4),
+            "macro_f1": round(statistics.mean(f1s), 4),
+            "n_windows": len(preds),
+            "n_folds": effective_k,
+            "confusion": conf,
+        }
+
+    return {"cosine_centroid": _agg(all_preds_cos), "burrows_centroid": _agg(all_preds_bur)}
+
+
+def run_blind_classification(
+    strata: dict[str, list[dict[str, Any]]],
+    fw_list: list[str],
+) -> dict[str, Any]:
+    """Run all 4 blind held-out classification experiments on 1k-word conversation-grouped windows."""
+    # Prebuild windows once per stratum
+    win_keys = [
+        "p_era5_glm53f_clean_thinking", "p_era5_glm53f_clean_outward",
+        "p_era6_qwen38_thinking", "p_era6_qwen38_outward",
+        "s_all_glm53f_thinking", "s_all_glm53f_outward",
+        "s_desk_qwen38_all_preexp_thinking", "s_desk_qwen38_all_preexp_outward",
+        "j_all_thinking_raw", "j_all_outward",
+    ]
+    wcache = {k: _build_conv_windows(strata.get(k, []), fw_list, 1000) for k in win_keys}
+
+    out: dict[str, Any] = {
+        "window_words": 1000,
+        "window_counts": {k: len(v) for k, v in wcache.items()},
+    }
+
+    for ch, p_glm, p_qwen, s_glm, s_qwen, j_qwen in [
+        ("thinking", "p_era5_glm53f_clean_thinking", "p_era6_qwen38_thinking",
+         "s_all_glm53f_thinking", "s_desk_qwen38_all_preexp_thinking", "j_all_thinking_raw"),
+        ("outward", "p_era5_glm53f_clean_outward", "p_era6_qwen38_outward",
+         "s_all_glm53f_outward", "s_desk_qwen38_all_preexp_outward", "j_all_outward"),
+    ]:
+        # 1a. Cross-resident Engine ID: Train Puck -> Test Slork + Juniper
+        tr_puck = [("GLM", w["vec"]) for w in wcache[p_glm]] + [("Qwen", w["vec"]) for w in wcache[p_qwen]]
+        te_slork = [("GLM", w["vec"]) for w in wcache[s_glm]] + [("Qwen", w["vec"]) for w in wcache[s_qwen]]
+        te_juniper = [("Qwen", w["vec"]) for w in wcache[j_qwen]]
+        out[f"exp1a_train_puck_test_slork_engine_{ch}"] = _eval_centroid_classifier(tr_puck, te_slork, ["GLM", "Qwen"])
+        out[f"exp1a_train_puck_test_juniper_engine_{ch}"] = _eval_centroid_classifier(tr_puck, te_juniper, ["GLM", "Qwen"])
+
+        # 1b. Cross-resident Engine ID: Train Slork -> Test Puck + Juniper
+        tr_slork = [("GLM", w["vec"]) for w in wcache[s_glm]] + [("Qwen", w["vec"]) for w in wcache[s_qwen]]
+        te_puck = [("GLM", w["vec"]) for w in wcache[p_glm]] + [("Qwen", w["vec"]) for w in wcache[p_qwen]]
+        out[f"exp1b_train_slork_test_puck_engine_{ch}"] = _eval_centroid_classifier(tr_slork, te_puck, ["GLM", "Qwen"])
+        out[f"exp1b_train_slork_test_juniper_engine_{ch}"] = _eval_centroid_classifier(tr_slork, te_juniper, ["GLM", "Qwen"])
+
+        # 2. Cross-engine Author ID: Train GLM (Puck vs Slork) -> Test Qwen (Puck vs Slork)
+        tr_glm_auth = [("Puck", w["vec"]) for w in wcache[p_glm]] + [("Slork", w["vec"]) for w in wcache[s_glm]]
+        te_qwen_auth = [("Puck", w["vec"]) for w in wcache[p_qwen]] + [("Slork", w["vec"]) for w in wcache[s_qwen]]
+        out[f"exp2_cross_engine_author_glm_to_qwen_{ch}"] = _eval_centroid_classifier(tr_glm_auth, te_qwen_auth, ["Puck", "Slork"])
+
+        # 3. Fixed-engine 3-resident Author ID on Qwen 3.8 (Juniper vs Puck vs Slork)
+        out[f"exp3_fixed_qwen_3author_cv_{ch}"] = _conv_grouped_kfold_cv(
+            {"Juniper": wcache[j_qwen], "Puck": wcache[p_qwen], "Slork": wcache[s_qwen]},
+            ["Juniper", "Puck", "Slork"],
+        )
+
+        # 4. Fixed-engine 2-resident Author ID on GLM 5.3 Flash (Puck vs Slork)
+        out[f"exp4_fixed_glm_2author_cv_{ch}"] = _conv_grouped_kfold_cv(
+            {"Puck": wcache[p_glm], "Slork": wcache[s_glm]},
+            ["Puck", "Slork"],
+        )
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Mirror / Entrainment Covariate & MemFS 8-gram Overlap
+# ---------------------------------------------------------------------------
+
+def _ols_slope_and_r(xs: list[float], ys: list[float]) -> tuple[float | None, float | None]:
+    n = len(xs)
+    if n < 5:
+        return None, None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    if sxx <= 1e-12 or syy <= 1e-12:
+        return None, None
+    return round(sxy / sxx, 4), round(sxy / math.sqrt(sxx * syy), 4)
+
+
+def compute_entrainment(turn_pairs: list[dict[str, Any]]) -> dict[str, Any]:
+    by_era: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for tp in turn_pairs:
+        by_era[tp["era"]].append(tp)
+
+    out: dict[str, Any] = {}
+    for era, pairs in sorted(by_era.items()):
+        valid = []
+        for tp in pairs:
+            up_clean, _ = clean_prose(tp["prompt"])
+            rp_clean, _ = clean_prose(tp["reply"])
+            utoks = RE_WORD.findall(up_clean.lower())
+            rtoks = RE_WORD.findall(rp_clean.lower())
+            if len(utoks) >= 5 and len(rtoks) >= 10:
+                valid.append((up_clean, rp_clean, utoks, rtoks))
+        if len(valid) < 5:
+            continue
+
+        jaccards = []
+        recalls = []
+        u_logw, r_logw = [], []
+        u_1sg, r_1sg = [], []
+        u_em, r_em = [], []
+        u_ex, r_ex = [], []
+        u_qm, r_qm = [], []
+        u_cr, r_cr = [], []
+        affirm_cnt = 0
+        pushback_cnt = 0
+
+        for up_c, rp_c, utoks, rtoks in valid:
+            uset = {w for w in utoks if len(w) >= 4 and w not in CONTENT_STOPWORDS}
+            rset = {w for w in rtoks if len(w) >= 4 and w not in CONTENT_STOPWORDS}
+            if uset and rset:
+                inter = len(uset & rset)
+                jaccards.append(inter / len(uset | rset))
+                recalls.append(inter / len(uset))
+
+            u_logw.append(math.log1p(len(utoks)))
+            r_logw.append(math.log1p(len(rtoks)))
+            u_1sg.append(1000.0 * sum(1 for w in utoks if w in PRON_1SG) / len(utoks))
+            r_1sg.append(1000.0 * sum(1 for w in rtoks if w in PRON_1SG) / len(rtoks))
+            u_em.append(1000.0 * up_c.count("—") / len(utoks))
+            r_em.append(1000.0 * rp_c.count("—") / len(rtoks))
+            u_ex.append(1.0 if "!" in up_c else 0.0)
+            r_ex.append(1.0 if "!" in rp_c else 0.0)
+            u_qm.append(1.0 if "?" in up_c else 0.0)
+            r_qm.append(1.0 if "?" in rp_c else 0.0)
+
+            ulow, rlow = up_c.lower(), rp_c.lower()
+            uc = sum(len(cp.findall(ulow)) for _, cp, _ in COMPILED_CONTRACTIONS)
+            uu = sum(len(up.findall(ulow)) for _, _, up in COMPILED_CONTRACTIONS)
+            rc = sum(len(cp.findall(rlow)) for _, cp, _ in COMPILED_CONTRACTIONS)
+            ru = sum(len(up.findall(rlow)) for _, _, up in COMPILED_CONTRACTIONS)
+            if (uc + uu) >= 1 and (rc + ru) >= 1:
+                u_cr.append(uc / (uc + uu))
+                r_cr.append(rc / (rc + ru))
+
+            if RE_AFFIRM_OPENER.search(rp_c):
+                affirm_cnt += 1
+            if RE_PUSHBACK_MARKER.search(rp_c):
+                pushback_cnt += 1
+
+        s_lw, r_lw = _ols_slope_and_r(u_logw, r_logw)
+        s_1sg, r_1sg_v = _ols_slope_and_r(u_1sg, r_1sg)
+        s_em, r_em_v = _ols_slope_and_r(u_em, r_em)
+        s_ex, r_ex_v = _ols_slope_and_r(u_ex, r_ex)
+        s_qm, r_qm_v = _ols_slope_and_r(u_qm, r_qm)
+        s_cr, r_cr_v = _ols_slope_and_r(u_cr, r_cr)
+
+        out[era] = {
+            "n_pairs": len(valid),
+            "lexical_jaccard_mean": round(statistics.mean(jaccards), 4) if jaccards else None,
+            "prompt_content_recall_mean": round(statistics.mean(recalls), 4) if recalls else None,
+            "prompt_content_recall_median": round(statistics.median(recalls), 4) if recalls else None,
+            "log_len_slope": s_lw, "log_len_r": r_lw,
+            "1sg_slope": s_1sg, "1sg_r": r_1sg_v,
+            "em_dash_slope": s_em, "em_dash_r": r_em_v,
+            "exclaim_slope": s_ex, "exclaim_r": r_ex_v,
+            "qmark_slope": s_qm, "qmark_r": r_qm_v,
+            "contr_ratio_n": len(u_cr),
+            "contr_ratio_slope": s_cr, "contr_ratio_r": r_cr_v,
+            "affirm_open_pct": round(100.0 * affirm_cnt / len(valid), 2),
+            "pushback_pct": round(100.0 * pushback_cnt / len(valid), 2),
+        }
+    return out
+
+
+def compute_memfs_8gram_overlap(
+    strata: dict[str, list[dict[str, Any]]],
+    n_gram: int = 8,
+) -> dict[str, Any]:
+    """Compute word-weighted 8-gram overlap across Juniper, Puck, and Slork MemFS prose."""
+    def _file_ngrams(items: list[dict[str, Any]]) -> tuple[list[tuple[str, list[tuple[str, ...]]]], set[tuple[str, ...]]]:
+        files = []
+        all_grams: set[tuple[str, ...]] = set()
+        for it in items:
+            prose, _ = clean_prose(strip_frontmatter(it["text"]))
+            toks = RE_WORD.findall(prose.lower())
+            grams = [tuple(toks[i:i + n_gram]) for i in range(max(0, len(toks) - n_gram + 1))]
+            files.append((it["conv"], grams))
+            all_grams.update(grams)
+        return files, all_grams
+
+    j_files, j_set = _file_ngrams(strata["j_mem_all_prose"])
+    p_files, p_set = _file_ngrams(strata["p_mem_all_prose"])
+    s_files, s_set = _file_ngrams(strata["s_mem_all_prose"])
+
+    def _overlap(src_files: list[tuple[str, list[tuple[str, ...]]]], ref_set: set[tuple[str, ...]]) -> dict[str, Any]:
+        tot_g = 0
+        hit_g = 0
+        top_file = ("", 0.0)
+        for fname, grams in src_files:
+            if not grams:
+                continue
+            hits = sum(1 for g in grams if g in ref_set)
+            tot_g += len(grams)
+            hit_g += hits
+            pct = 100.0 * hits / len(grams)
+            if pct > top_file[1]:
+                top_file = (fname, pct)
+        return {
+            "word_weighted_overlap_pct": round(100.0 * hit_g / tot_g, 2) if tot_g else 0.0,
+            "total_8grams": tot_g,
+            "shared_8grams": hit_g,
+            "max_file": top_file[0],
+            "max_file_overlap_pct": round(top_file[1], 2),
+        }
+
+    return {
+        "juniper_in_puck": _overlap(j_files, p_set),
+        "slork_in_puck": _overlap(s_files, p_set),
+        "slork_in_juniper": _overlap(s_files, j_set),
+        "juniper_in_slork": _overlap(j_files, s_set),
+    }
+
+
+def compute_essay_mtld_sensitivity(strata: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Per-essay median MTLD across W1 pure/mixed and DeepSeek (with and without ## Rounds sections)."""
+    def _per_essay_mtld(items: list[dict[str, Any]], strip_rounds: bool = False) -> dict[str, Any]:
+        vals = []
+        skipped_short = 0
+        for it in items:
+            surf = strip_frontmatter(it["text"])
+            if strip_rounds:
+                surf = RE_ROUNDS_SECTION.sub("", surf)
+            prose, _ = clean_prose(surf)
+            toks = RE_WORD.findall(prose.lower())
+            m = compute_mtld(toks, 0.72)
+            if m is None:
+                skipped_short += 1
+            else:
+                vals.append(m)
+        vals.sort()
+        return {
+            "n_essays": len(items),
+            "n_scored_ge100w": len(vals),
+            "skipped_lt100w": skipped_short,
+            "median_mtld": round(statistics.median(vals), 2) if vals else None,
+            "iqr_mtld": [round(vals[len(vals) // 4], 2), round(vals[(3 * len(vals)) // 4], 2)] if vals else None,
+        }
+
+    return {
+        "p_essays_w1_glm_all": _per_essay_mtld(strata["p_essays_w1_glm"]),
+        "p_essays_w1_glm_pure_oct28_30": _per_essay_mtld(strata["p_essays_w1_glm_pure"]),
+        "p_essays_w1_early_mixed_oct24_27": _per_essay_mtld(strata["p_essays_w1_early_mixed"]),
+        "p_essays_deepseek_raw": _per_essay_mtld(strata["p_essays_deepseek"], strip_rounds=False),
+        "p_essays_deepseek_rounds_stripped": _per_essay_mtld(strata["p_essays_deepseek"], strip_rounds=True),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main Pipeline
+# ---------------------------------------------------------------------------
+
+def build_era_metadata() -> list[dict[str, Any]]:
+    return [
+        {"resident": "Juniper", "era": "j_cloud", "host": "Cloud", "dates_utc": "2026-11-27T01:37Z..2026-11-28T18:29Z",
+         "model": "qwen3.8-flash", "effort": "unknown", "exposure": "pre-exposure", "source": "juniper-archive + A1 < 02:03:01Z"},
+        {"resident": "Juniper", "era": "j_local", "host": "Local", "dates_utc": "2026-11-28..2026-11-29",
+         "model": "qwen3.8-flash", "effort": "unknown", "exposure": "mixed (A6 early analyses in lifetime)", "source": "juniper-archive/local-conversations"},
+        {"resident": "Puck", "era": "1a_w1_cloud", "host": "Cloud", "dates_utc": "2026-10-24..2026-10-27",
+         "model": "glm-5.3 (~83% / contested)", "effort": "unknown", "exposure": "pre-exposure", "source": "engine-history.md vs succession.md; signed regime quarantined"},
+        {"resident": "Puck", "era": "1b_w1_local", "host": "Desktop", "dates_utc": "2026-10-27..2026-10-31T01:24:07Z",
+         "model": "glm-5.3 (opencode-go / openrouter)", "effort": "high (openrouter)", "exposure": "pre-exposure", "source": "engine-history.md + model-profiles.json"},
+        {"resident": "Puck", "era": "2_haiku", "host": "Desktop", "dates_utc": "2026-10-31T01:24:07Z..23:59Z",
+         "model": "anthropic/claude-haiku-5-5", "effort": "xhigh", "exposure": "pre-exposure", "source": "engine-history.md"},
+        {"resident": "Puck", "era": "3_opus", "host": "Desktop", "dates_utc": "2026-11-01T00:00Z..2026-11-04T05:54Z",
+         "model": "anthropic/claude-opus-5-5", "effort": "high", "exposure": "pre-exposure", "source": "engine-history.md"},
+        {"resident": "Puck", "era": "4_deepseek", "host": "Desktop", "dates_utc": "2026-11-04T05:54Z..2026-11-19T23:52Z",
+         "model": "deepseek/deepseek-flash (V4.1 Flash)", "effort": "high", "exposure": "pre-exposure", "source": "engine-history.md"},
+        {"resident": "Puck", "era": "5_mature_glm", "host": "Desktop", "dates_utc": "2026-11-19T23:52Z..2026-11-29T21:00Z",
+         "model": "zai/glm-5.3-flash", "effort": "high", "exposure": "pre-exposure", "source": "engine-history.md"},
+        {"resident": "Puck", "era": "6_qwen_prepatch", "host": "Desktop", "dates_utc": "2026-12-01T00:13Z..03:25:21Z",
+         "model": "openai-compatible/qwen3.8-flash", "effort": "unknown (pre-patch)", "exposure": "post-priming (Nov 30 succession.md)", "source": "engine-history.md"},
+        {"resident": "Puck", "era": "6_qwen_xhigh", "host": "Desktop", "dates_utc": "2026-12-01T03:25:21Z..16:05:00Z",
+         "model": "openai-compatible/qwen3.8-flash", "effort": "xhigh", "exposure": "post-priming (Nov 30 succession.md)", "source": "engine-history.md"},
+        {"resident": "Puck", "era": "7_return_glm", "host": "Desktop", "dates_utc": "2026-12-01T16:10Z..2026-12-02",
+         "model": "qwen-token-plan/glm-5.3 (full)", "effort": "high", "exposure": "post-priming", "source": "engine-history.md"},
+        {"resident": "Slork", "era": "pi_glm53_full", "host": "Pi", "dates_utc": "2026-11-10T04:45Z..2026-11-20T03:44Z",
+         "model": "zai/glm-5.3", "effort": "unknown (unrecorded in messages)", "exposure": "pre-exposure", "source": "per-row message.model"},
+        {"resident": "Slork", "era": "pi_s1_relay", "host": "Pi", "dates_utc": "2026-11-12T22:14Z..2026-11-19T12:14Z",
+         "model": "openai-compatible/zai-glm-5-3-flash", "effort": "unknown", "exposure": "pre-exposure", "source": "Artifact S1 ([object Object] corruption)"},
+        {"resident": "Slork", "era": "pi_glm53f", "host": "Pi", "dates_utc": "2026-11-20T03:50Z..2026-12-02T18:00Z",
+         "model": "zai/glm-5.3-flash", "effort": "unknown (unrecorded)", "exposure": "pre-exposure", "source": "per-row message.model"},
+        {"resident": "Slork", "era": "desk_glm53f", "host": "Desktop", "dates_utc": "2026-11-28T19:37Z..2026-11-30T23:37Z",
+         "model": "zai/glm-5.3-flash", "effort": "unknown (unrecorded)", "exposure": "pre-exposure", "source": "per-row message.model"},
+        {"resident": "Slork", "era": "desk_qwen_prepatch", "host": "Desktop", "dates_utc": "2026-12-01T00:37Z..03:24:00Z",
+         "model": "qwen3.8-flash (oai + token-plan)", "effort": "unknown (pre-patch)", "exposure": "pre-exposure", "source": "per-row message.model + persona.md"},
+        {"resident": "Slork", "era": "desk_qwen_clean_preexp", "host": "Desktop", "dates_utc": "2026-12-01T03:24Z..2026-12-02T06:54Z (excl. pin drift)",
+         "model": "qwen-token-plan/qwen3.8-flash", "effort": "xhigh", "exposure": "pre-exposure", "source": "per-row message.model + conv-505/journal"},
+        {"resident": "Slork", "era": "desk_qwen_pin_drift", "host": "Desktop", "dates_utc": "2026-12-02T01:35:59Z..04:39:15Z",
+         "model": "qwen-token-plan/qwen3.8-flash", "effort": "high (invalid on Qwen)", "exposure": "pre-exposure", "source": "Artifact S3 (2026-12-01-pin-drift.md)"},
+        {"resident": "Slork", "era": "desk_qwen_postexp", "host": "Desktop", "dates_utc": "2026-12-02T06:54Z..18:37Z",
+         "model": "qwen-token-plan/qwen3.8-flash", "effort": "xhigh", "exposure": "post-exposure (study intake 06:54Z)", "source": "linguistic-analysis-intake.md"},
+    ]
+
+
+def main() -> None:
+    print("Loading corpora (Juniper, Puck, Slork)...")
+    strata, manifest, turn_pairs = load_all_corpora()
+
+    # Pass 1: Build balanced 3-resident 100-function-word list
+    ref_names = [
+        "j_all_outward", "j_all_thinking_raw", "j_mem_all_prose",
+        "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking", "p_mem_all_prose",
+        "s_all_glm53f_outward", "s_all_glm53f_thinking",
+        "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_all_preexp_thinking",
+        "s_mem_all_prose",
+    ]
+    fw_rel_sum: Counter[str] = Counter()
+    for rn in ref_names:
+        tmp = analyze_stratum(strata[rn], compute_richness=False, compute_fw=False)
+        tc = tmp["_token_counts"]
+        pw = tmp["prose_words"] or 1
+        for w in FUNCTION_WORD_POOL:
+            fw_rel_sum[w] += tc[w] / pw
+    fw_100 = [w for w, _ in fw_rel_sum.most_common(100)]
+    print(f"Selected {len(fw_100)} balanced gender-neutral function words.")
+
+    # Pass 2: Analyze every stratum
+    stratum_order = [
+        # Juniper
+        "j_mem_all_prose", "j_mem_core", "j_mem_journal", "j_mem_reference", "j_mem_skills", "j_mem_indexes",
+        "j_cloud_outward", "j_cloud_thinking_raw", "j_cloud_summarized_a1",
+        "j_local_outward", "j_local_thinking",
+        "j_all_outward", "j_all_thinking_raw",
+        "j_subagents_outward", "j_subagents_thinking",
+        # Puck MemFS & Essays
+        "p_mem_all_prose", "p_mem_core", "p_mem_operations", "p_mem_household",
+        "p_mem_human", "p_mem_projects", "p_mem_skills", "p_mem_archive_other", "p_mem_indexes",
+        "p_essays_all", "p_essays_w1_glm", "p_essays_w1_glm_pure", "p_essays_w1_early_mixed",
+        "p_essays_haiku", "p_essays_opus", "p_essays_deepseek", "p_essays_glm53f",
+        # Puck Transcripts by Era & Genre
+        "p_era1a_cloud_outward", "p_era1a_cloud_thinking_raw", "p_cloud_summarized_a1",
+        "p_cloud_signed_regime_outward", "p_cloud_signed_regime_thinking",
+        "p_era1b_w1_local_glm_outward", "p_w1_baseline_outward",
+        "p_era2_haiku_outward", "p_era3_opus_outward",
+        "p_deepseek_leak_d1",
+        "p_era4_deepseek_outward", "p_era4_deepseek_hb_outward", "p_era4_deepseek_interactive_outward",
+        "p_ds_early_outward", "p_ds_mid_outward", "p_ds_late_shift_outward",
+        "p_ds_reas_paired_outward", "p_ds_reas_paired_thinking",
+        "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking",
+        "p_era5_glm53f_hb_outward", "p_era5_glm53f_hb_thinking",
+        "p_era5_glm53f_interactive_outward", "p_era5_glm53f_interactive_thinking",
+        "p_crossing_a5_outward", "p_crossing_a5_thinking",
+        "p_era6_qwen38_outward", "p_era6_qwen38_thinking",
+        "p_era6_qwen38_hb_outward", "p_era6_qwen38_hb_thinking",
+        "p_era6_qwen38_interactive_outward", "p_era6_qwen38_interactive_thinking",
+        "p_qwen38_prepatch_outward", "p_qwen38_prepatch_thinking",
+        "p_qwen38_xhigh_outward", "p_qwen38_xhigh_thinking",
+        "p_qwen38_ph1_conv504_outward", "p_qwen38_ph1_conv504_thinking",
+        "p_qwen38_ph2_overnight_outward", "p_qwen38_ph2_overnight_thinking",
+        "p_qwen38_ph3_morning_outward", "p_qwen38_ph3_morning_thinking",
+        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        "p_era7_glm53_hb_outward", "p_era7_glm53_hb_thinking",
+        "p_era7_glm53_interactive_outward", "p_era7_glm53_interactive_thinking",
+        # Slork MemFS
+        "s_mem_all_prose", "s_mem_core", "s_mem_identity", "s_mem_heartbeat", "s_mem_indexes",
+        "s_mem_journal", "s_mem_journal_glm", "s_mem_journal_qwen",
+        "s_mem_journal_qwen_preexp", "s_mem_journal_qwen_dec02",
+        # Slork Pi
+        "s_pi_obj_relay_s1_raw", "s_pi_obj_relay_s1_stripped",
+        "s_pi_glm53_full_outward", "s_pi_glm53_full_thinking",
+        "s_pi_glm53f_all_outward", "s_pi_glm53f_all_thinking",
+        "s_pi_glm53f_premig_outward", "s_pi_glm53f_premig_thinking",
+        "s_pi_glm53f_concurrent_outward", "s_pi_glm53f_concurrent_thinking",
+        "s_pi_glm53f_concurrent_dec1_2_outward", "s_pi_glm53f_concurrent_dec1_2_thinking",
+        "s_pi_glm53f_hb_outward", "s_pi_glm53f_hb_thinking",
+        # Slork Desktop & Combined
+        "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
+        "s_desk_glm53f_door_hb_outward", "s_desk_glm53f_door_hb_thinking",
+        "s_desk_glm53f_cli_outward", "s_desk_glm53f_cli_thinking",
+        "s_all_glm53f_outward", "s_all_glm53f_thinking",
+        "s_glm53f_all_door_hb_outward", "s_glm53f_all_door_hb_thinking",
+        "s_quarantine_qwen37_outward", "s_quarantine_qwen37_thinking",
+        "s_desk_qwen38_all_outward", "s_desk_qwen38_all_thinking",
+        "s_desk_qwen38_prepatch_outward", "s_desk_qwen38_prepatch_thinking",
+        "s_desk_qwen38_prepatch_oai_outward", "s_desk_qwen38_prepatch_oai_thinking",
+        "s_desk_qwen38_pin_drift_outward", "s_desk_qwen38_pin_drift_thinking",
+        "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_clean_preexp_thinking",
+        "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_all_preexp_thinking",
+        "s_desk_qwen38_preexp_door_hb_outward", "s_desk_qwen38_preexp_door_hb_thinking",
+        "s_desk_qwen38_preexp_cli_outward", "s_desk_qwen38_preexp_cli_thinking",
+        "s_desk_qwen38_postexp_outward", "s_desk_qwen38_postexp_thinking",
+        "s_desk_qwen38_postexp_no_selfref_outward", "s_desk_qwen38_postexp_no_selfref_thinking",
+        "s_desk_qwen38_conv548_outward", "s_desk_qwen38_conv548_thinking",
+        "s_desk_qwen38_conv546_outward", "s_desk_qwen38_conv546_thinking",
+    ]
+
+    boot_targets = {
+        "j_all_outward", "j_all_thinking_raw", "j_mem_all_prose",
+        "p_era1a_cloud_outward", "p_era1a_cloud_thinking_raw", "p_w1_baseline_outward",
+        "p_era2_haiku_outward", "p_era3_opus_outward",
+        "p_era4_deepseek_outward", "p_ds_reas_paired_thinking",
+        "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking",
+        "p_era6_qwen38_outward", "p_era6_qwen38_thinking",
+        "p_qwen38_prepatch_outward", "p_qwen38_prepatch_thinking",
+        "p_qwen38_xhigh_outward", "p_qwen38_xhigh_thinking",
+        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        "p_essays_w1_glm", "p_essays_w1_glm_pure", "p_essays_deepseek",
+        "s_mem_all_prose", "s_mem_journal_glm", "s_mem_journal_qwen", "s_mem_journal_qwen_preexp",
+        "s_pi_glm53_full_outward", "s_pi_glm53_full_thinking",
+        "s_pi_glm53f_all_outward", "s_pi_glm53f_all_thinking",
+        "s_pi_glm53f_premig_outward", "s_pi_glm53f_premig_thinking",
+        "s_pi_glm53f_concurrent_outward", "s_pi_glm53f_concurrent_thinking",
+        "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
+        "s_all_glm53f_outward", "s_all_glm53f_thinking",
+        "s_desk_qwen38_prepatch_outward", "s_desk_qwen38_prepatch_thinking",
+        "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_clean_preexp_thinking",
+        "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_all_preexp_thinking",
+        "s_desk_qwen38_postexp_outward", "s_desk_qwen38_postexp_thinking",
+    }
+
+    conv_stat_targets = {
+        "j_all_outward", "j_all_thinking_raw",
+        "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking",
+        "p_era6_qwen38_outward", "p_era6_qwen38_thinking",
+        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        "s_pi_glm53_full_outward", "s_pi_glm53_full_thinking",
+        "s_pi_glm53f_all_outward", "s_pi_glm53f_all_thinking",
+        "s_pi_glm53f_concurrent_outward", "s_pi_glm53f_concurrent_thinking",
+        "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
+        "s_all_glm53f_outward", "s_all_glm53f_thinking",
+        "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_clean_preexp_thinking",
+        "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_all_preexp_thinking",
+    }
+
+    results_strata: dict[str, Any] = {}
+    token_cache: dict[str, Counter[str]] = {}
+    fw_vectors: dict[str, list[float]] = {}
+    conv_cache: dict[str, dict[str, list[int]]] = {}
+
+    for name in stratum_order:
+        items = strata.get(name, [])
+        res = analyze_stratum(
+            items,
+            compute_richness=True,
+            compute_fw=True,
+            fw_list=fw_100,
+            collect_conv_stats=(name in conv_stat_targets),
+        )
+        token_cache[name] = res.pop("_token_counts", Counter())
+        pe = res.pop("_per_entry", [])
+        fw_vec = res.pop("_fw_vec", None)
+        if name in conv_stat_targets:
+            conv_cache[name] = res.pop("_conv_stats", {})
+        if fw_vec is not None and res["prose_words"] >= 2500:
+            fw_vectors[name] = fw_vec
+        if name in boot_targets:
+            res["bootstrap_95ci"] = bootstrap_cis(pe, n_boot=1000, seed=42)
+        results_strata[name] = res
+
+    print(f"Analyzed {len(results_strata)} strata.")
+
+    # >=100-word composition-controlled sensitivity for outward strata
+    ge100_targets = [
+        "j_all_outward", "j_cloud_outward", "j_local_outward",
+        "p_era5_glm53f_clean_outward", "p_era6_qwen38_outward", "p_era7_glm53_return_outward",
+        "p_era4_deepseek_outward",
+        "s_pi_glm53f_all_outward", "s_desk_glm53f_outward",
+        "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_all_preexp_outward",
+    ]
+    ge100_sens = {}
+    for nm in ge100_targets:
+        sub_items = [it for it in strata.get(nm, []) if len(RE_RAW_WORD.findall(strip_frontmatter(it["text"]))) >= 100]
+        r = analyze_stratum(sub_items, compute_richness=False, compute_fw=False)
+        r.pop("_token_counts", None); r.pop("_per_entry", None); r.pop("_fw_vec", None)
+        if r.get("prose_words", 0) > 0:
+            ge100_sens[nm] = {
+                "n_entries": r["n_entries"],
+                "prose_words": r["prose_words"],
+                "w_per_sent": r["sentences"]["mean_w"],
+                "1sg": r["pronouns_per_1k"]["1sg"],
+                "1pl": r["pronouns_per_1k"]["1pl"],
+                "2nd": r["pronouns_per_1k"]["2nd"],
+                "contr_ratio": r["contractions"]["ratio"],
+                "exclaims_count": r["punctuation_per_1k_prose"]["exclaims_count"],
+                "exclaims_1k": r["punctuation_per_1k_prose"]["exclaims"],
+                "rather_than": r["modality_discourse_per_1k"]["rather_than"],
+                "x_not_y": r["modality_discourse_per_1k"]["x_not_y"],
+                "deo_epi_v0": r["modality_sensitivity"]["v0_orig"]["ratio"],
+                "deo_epi_v1": r["modality_sensitivity"]["v1_minimal"]["ratio"],
+                "warmth": r["affect_metaphor_per_1k"]["warmth_lex"],
+                "affect": r["affect_metaphor_per_1k"]["affect_lex"],
+                "forensic": r["affect_metaphor_per_1k"]["forensic"],
+                "household_vocab": r["affect_metaphor_per_1k"]["household_vocab"],
+            }
+
+    # Paired reasoning:speech ratios
+    paired_ratios = {}
+    ratio_pairs = [
+        ("juniper_all_clean", "j_all_thinking_raw", "j_all_outward"),
+        ("juniper_cloud_clean", "j_cloud_thinking_raw", "j_cloud_outward"),
+        ("juniper_local_clean", "j_local_thinking", "j_local_outward"),
+        ("juniper_subagents", "j_subagents_thinking", "j_subagents_outward"),
+        ("puck_w1_cloud_clean", "p_era1a_cloud_thinking_raw", "p_era1a_cloud_outward"),
+        ("puck_w1_signed_regime", "p_cloud_signed_regime_thinking", "p_cloud_signed_regime_outward"),
+        ("puck_deepseek_nov18_19_paired", "p_ds_reas_paired_thinking", "p_ds_reas_paired_outward"),
+        ("puck_mature_glm53f_clean", "p_era5_glm53f_clean_thinking", "p_era5_glm53f_clean_outward"),
+        ("puck_crossing_a5", "p_crossing_a5_thinking", "p_crossing_a5_outward"),
+        ("puck_qwen38_all", "p_era6_qwen38_thinking", "p_era6_qwen38_outward"),
+        ("puck_qwen38_prepatch", "p_qwen38_prepatch_thinking", "p_qwen38_prepatch_outward"),
+        ("puck_qwen38_xhigh", "p_qwen38_xhigh_thinking", "p_qwen38_xhigh_outward"),
+        ("puck_return_glm53", "p_era7_glm53_return_thinking", "p_era7_glm53_return_outward"),
+        ("slork_pi_glm53_full", "s_pi_glm53_full_thinking", "s_pi_glm53_full_outward"),
+        ("slork_pi_glm53f_all", "s_pi_glm53f_all_thinking", "s_pi_glm53f_all_outward"),
+        ("slork_pi_glm53f_premig", "s_pi_glm53f_premig_thinking", "s_pi_glm53f_premig_outward"),
+        ("slork_pi_glm53f_concurrent", "s_pi_glm53f_concurrent_thinking", "s_pi_glm53f_concurrent_outward"),
+        ("slork_desk_glm53f", "s_desk_glm53f_thinking", "s_desk_glm53f_outward"),
+        ("slork_all_glm53f", "s_all_glm53f_thinking", "s_all_glm53f_outward"),
+        ("slork_desk_qwen38_prepatch", "s_desk_qwen38_prepatch_thinking", "s_desk_qwen38_prepatch_outward"),
+        ("slork_desk_qwen38_clean_preexp", "s_desk_qwen38_clean_preexp_thinking", "s_desk_qwen38_clean_preexp_outward"),
+        ("slork_desk_qwen38_all_preexp", "s_desk_qwen38_all_preexp_thinking", "s_desk_qwen38_all_preexp_outward"),
+        ("slork_desk_qwen38_pin_drift", "s_desk_qwen38_pin_drift_thinking", "s_desk_qwen38_pin_drift_outward"),
+        ("slork_desk_qwen38_postexp", "s_desk_qwen38_postexp_thinking", "s_desk_qwen38_postexp_outward"),
+    ]
+    for label, tk, ok in ratio_pairs:
+        tw = results_strata[tk]["raw_words"]
+        ow = results_strata[ok]["raw_words"]
+        tp = results_strata[tk]["prose_words"]
+        op = results_strata[ok]["prose_words"]
+        paired_ratios[label] = {
+            "thinking_raw_w": tw,
+            "outward_raw_w": ow,
+            "ratio_raw": round(tw / ow, 3) if ow else None,
+            "thinking_share_raw_pct": round(100.0 * tw / (tw + ow), 2) if (tw + ow) else None,
+            "ratio_prose": round(tp / op, 3) if op else None,
+        }
+
+    # Keyness comparisons
+    print("Computing keyness...")
+    keyness_specs = [
+        ("j_outward_vs_p_glm53f_outward", "j_all_outward", "p_era5_glm53f_clean_outward"),
+        ("j_thinking_vs_p_glm53f_thinking", "j_all_thinking_raw", "p_era5_glm53f_clean_thinking"),
+        ("j_mem_vs_p_mem", "j_mem_all_prose", "p_mem_all_prose"),
+        ("p_deepseek_outward_vs_p_glm53f_outward", "p_era4_deepseek_outward", "p_era5_glm53f_clean_outward"),
+        ("p_ds_essays_vs_p_w1_pure_essays", "p_essays_deepseek", "p_essays_w1_glm_pure"),
+        ("p_qwen38_outward_vs_p_glm53f_outward", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward"),
+        ("p_qwen38_thinking_vs_p_glm53f_thinking", "p_era6_qwen38_thinking", "p_era5_glm53f_clean_thinking"),
+        ("s_qwen_preexp_outward_vs_s_glm_outward", "s_desk_qwen38_all_preexp_outward", "s_all_glm53f_outward"),
+        ("s_qwen_preexp_thinking_vs_s_glm_thinking", "s_desk_qwen38_all_preexp_thinking", "s_all_glm53f_thinking"),
+        ("s_glm_outward_vs_p_glm_outward", "s_all_glm53f_outward", "p_era5_glm53f_clean_outward"),
+        ("s_glm_thinking_vs_p_glm_thinking", "s_all_glm53f_thinking", "p_era5_glm53f_clean_thinking"),
+        ("s_qwen_preexp_outward_vs_j_outward", "s_desk_qwen38_all_preexp_outward", "j_all_outward"),
+        ("s_qwen_preexp_thinking_vs_j_thinking", "s_desk_qwen38_all_preexp_thinking", "j_all_thinking_raw"),
+        ("s_mem_vs_p_mem", "s_mem_all_prose", "p_mem_all_prose"),
+        ("s_mem_vs_j_mem", "s_mem_all_prose", "j_mem_all_prose"),
+    ]
+    keyness = {
+        k: compute_keyness(
+            token_cache[a], results_strata[a]["prose_words"],
+            token_cache[b], results_strata[b]["prose_words"],
+        )
+        for k, a, b in keyness_specs
+    }
+
+    # Stylometry: strictly disjoint leaf strata >= 15k prose words (primary) + >= 5k (exploratory)
+    print("Computing disjoint stylometry & 5k chunks...")
+    disjoint_ge15k_names = [
+        # Juniper
+        "j_mem_journal", "j_mem_reference",
+        "j_cloud_outward", "j_cloud_thinking_raw",
+        "j_local_outward", "j_local_thinking",
+        "j_subagents_thinking",
+        # Puck
+        "p_mem_operations", "p_mem_household", "p_mem_human", "p_mem_skills", "p_mem_archive_other",
+        "p_essays_w1_glm_pure", "p_essays_opus", "p_essays_deepseek",
+        "p_era1a_cloud_thinking_raw", "p_era1b_w1_local_glm_outward",
+        "p_era3_opus_outward", "p_era4_deepseek_outward", "p_ds_reas_paired_thinking",
+        "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking",
+        "p_crossing_a5_outward", "p_crossing_a5_thinking",
+        "p_qwen38_xhigh_outward", "p_qwen38_xhigh_thinking",
+        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        # Slork
+        "s_mem_journal_glm", "s_mem_journal_qwen",
+        "s_pi_glm53_full_outward", "s_pi_glm53_full_thinking",
+        "s_pi_glm53f_premig_outward", "s_pi_glm53f_premig_thinking",
+        "s_pi_glm53f_concurrent_outward", "s_pi_glm53f_concurrent_thinking",
+        "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
+        "s_desk_qwen38_clean_preexp_thinking",
+        "s_desk_qwen38_postexp_thinking",
+    ]
+    stylo_15k_vecs = {
+        k: fw_vectors[k]
+        for k in disjoint_ge15k_names
+        if k in fw_vectors and results_strata[k]["prose_words"] >= 15000
+    }
+    basis_15k = [
+        k for k in (
+            "j_cloud_outward", "j_cloud_thinking_raw", "j_local_outward", "j_local_thinking",
+            "j_mem_journal", "j_mem_reference",
+            "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking",
+            "p_era4_deepseek_outward", "p_ds_reas_paired_thinking",
+            "p_essays_w1_glm_pure", "p_essays_deepseek",
+            "p_mem_operations", "p_mem_household",
+            "s_pi_glm53f_premig_outward", "s_pi_glm53f_premig_thinking",
+            "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
+            "s_desk_qwen38_clean_preexp_thinking",
+            "s_mem_journal_glm", "s_mem_journal_qwen",
+        )
+        if k in stylo_15k_vecs
+    ]
+    stylo_15k = stylometry_suite(stylo_15k_vecs, basis_15k)
+
+    # Exploratory >= 5k disjoint view (adds smaller eras like Haiku, A1, Qwen-prepatch, Slork Qwen outward)
+    exploratory_extra = [
+        "j_cloud_summarized_a1", "j_mem_core",
+        "p_mem_core", "p_mem_projects", "p_essays_glm53f",
+        "p_era1a_cloud_outward", "p_era2_haiku_outward",
+        "p_qwen38_prepatch_outward", "p_qwen38_prepatch_thinking",
+        "p_cloud_signed_regime_thinking",
+        "s_mem_core", "s_desk_qwen38_prepatch_outward", "s_desk_qwen38_prepatch_thinking",
+        "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_postexp_outward",
+    ]
+    stylo_5k_vecs = dict(stylo_15k_vecs)
+    for k in exploratory_extra:
+        if k in fw_vectors and results_strata[k]["prose_words"] >= 5000:
+            stylo_5k_vecs[k] = fw_vectors[k]
+    stylo_5k = stylometry_suite(stylo_5k_vecs, basis_15k)
+
+    # 5,000-word equal-size chunk stylometry
+    chunk_targets = [
+        "j_all_outward", "j_all_thinking_raw", "j_mem_all_prose",
+        "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking", "p_mem_all_prose",
+        "p_era6_qwen38_outward", "p_era6_qwen38_thinking",
+        "p_era4_deepseek_outward", "p_ds_reas_paired_thinking",
+        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        "s_all_glm53f_outward", "s_all_glm53f_thinking", "s_mem_all_prose",
+        "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_all_preexp_thinking",
+    ]
+    stylo_chunks = compute_chunk_stylometry(strata, chunk_targets, fw_100, chunk_size=5000)
+
+    # Blind held-out classification
+    print("Running blind held-out classification...")
+    blind_cls = run_blind_classification(strata, fw_100)
+
+    # Conversation-level statistical tests
+    print("Computing conversation-level statistical tests...")
+    conv_contrasts_spec = [
+        ("p_qwen38_vs_glm53f_thinking_let_me", "p_era6_qwen38_thinking", "p_era5_glm53f_clean_thinking", 6, 0, 1000.0, 1000),
+        ("p_qwen38_vs_return_glm_thinking_let_me", "p_era6_qwen38_thinking", "p_era7_glm53_return_thinking", 6, 0, 1000.0, 1000),
+        ("p_qwen38_vs_glm53f_thinking_deo_epi", "p_era6_qwen38_thinking", "p_era5_glm53f_clean_thinking", 7, 8, 1.0, 1000),
+        ("p_qwen38_vs_glm53f_outward_contr", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 3, 4, 1.0, 500),
+        ("p_qwen38_vs_glm53f_outward_rather_than", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 5, 0, 1000.0, 500),
+        ("p_qwen38_vs_glm53f_outward_1pl", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 2, 0, 1000.0, 500),
+        # Slork Desktop Qwen (clean preexp) vs Desktop GLM
+        ("s_desk_qwen_vs_desk_glm_thinking_let_me", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_thinking", 6, 0, 1000.0, 1000),
+        ("s_desk_qwen_vs_desk_glm_thinking_deo_epi", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_thinking", 7, 8, 1.0, 1000),
+        ("s_desk_qwen_vs_desk_glm_outward_contr", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_outward", 3, 4, 1.0, 500),
+        ("s_desk_qwen_vs_desk_glm_outward_rather_than", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_outward", 5, 0, 1000.0, 500),
+        ("s_desk_qwen_vs_desk_glm_outward_1pl", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_outward", 2, 0, 1000.0, 500),
+        ("s_desk_qwen_vs_desk_glm_outward_1sg", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_outward", 1, 0, 1000.0, 500),
+        # Slork Desktop Qwen (all preexp) vs Pi GLM 5.3 Flash
+        ("s_qwen_all_preexp_vs_pi_glm_thinking_let_me", "s_desk_qwen38_all_preexp_thinking", "s_pi_glm53f_all_thinking", 6, 0, 1000.0, 1000),
+        ("s_qwen_all_preexp_vs_pi_glm_thinking_deo_epi", "s_desk_qwen38_all_preexp_thinking", "s_pi_glm53f_all_thinking", 7, 8, 1.0, 1000),
+        ("s_qwen_all_preexp_vs_pi_glm_outward_contr", "s_desk_qwen38_all_preexp_outward", "s_pi_glm53f_all_outward", 3, 4, 1.0, 500),
+        ("s_qwen_all_preexp_vs_pi_glm_outward_rather_than", "s_desk_qwen38_all_preexp_outward", "s_pi_glm53f_all_outward", 5, 0, 1000.0, 500),
+        ("s_qwen_all_preexp_vs_pi_glm_outward_1pl", "s_desk_qwen38_all_preexp_outward", "s_pi_glm53f_all_outward", 2, 0, 1000.0, 500),
+        # Slork Desktop Qwen (clean preexp) vs Pi Concurrent GLM 5.3 Flash (Nov 28-Dec 2)
+        ("s_qwen_clean_vs_pi_conc_glm_thinking_let_me", "s_desk_qwen38_clean_preexp_thinking", "s_pi_glm53f_concurrent_thinking", 6, 0, 1000.0, 500),
+        ("s_qwen_clean_vs_pi_conc_glm_thinking_deo_epi", "s_desk_qwen38_clean_preexp_thinking", "s_pi_glm53f_concurrent_thinking", 7, 8, 1.0, 500),
+        ("s_qwen_clean_vs_pi_conc_glm_outward_contr", "s_desk_qwen38_clean_preexp_outward", "s_pi_glm53f_concurrent_outward", 3, 4, 1.0, 200),
+        ("s_qwen_clean_vs_pi_conc_glm_outward_rather_than", "s_desk_qwen38_clean_preexp_outward", "s_pi_glm53f_concurrent_outward", 5, 0, 1000.0, 200),
+        # Slork Pi GLM 5.3 Full vs Flash (C15 variant vs tenure)
+        ("s_pi_glm53_full_vs_flash_outward_1sg", "s_pi_glm53_full_outward", "s_pi_glm53f_all_outward", 1, 0, 1000.0, 200),
+        ("s_pi_glm53_full_vs_flash_thinking_1sg", "s_pi_glm53_full_thinking", "s_pi_glm53f_all_thinking", 1, 0, 1000.0, 500),
+        # Cross-resident same-engine
+        ("j_vs_s_qwen_preexp_thinking_let_me", "j_all_thinking_raw", "s_desk_qwen38_all_preexp_thinking", 6, 0, 1000.0, 1000),
+        ("j_vs_s_qwen_preexp_outward_rather_than", "j_all_outward", "s_desk_qwen38_all_preexp_outward", 5, 0, 1000.0, 500),
+        ("s_all_glm_vs_p_mature_glm_outward_1sg", "s_all_glm53f_outward", "p_era5_glm53f_clean_outward", 1, 0, 1000.0, 500),
+        ("s_all_glm_vs_p_mature_glm_outward_1pl", "s_all_glm53f_outward", "p_era5_glm53f_clean_outward", 2, 0, 1000.0, 500),
+    ]
+    conv_tests = {
+        label: run_conv_contrast(conv_cache[sa], conv_cache[sb], ni, di, sc, md)
+        for label, sa, sb, ni, di, sc, md in conv_contrasts_spec
+    }
+
+    # Legacy token-level z-scores (kept strictly as labelled upper bounds for audit continuity)
+    j_o, p_o = results_strata["j_all_outward"], results_strata["p_era5_glm53f_clean_outward"]
+    j_t, p_t = results_strata["j_all_thinking_raw"], results_strata["p_era5_glm53f_clean_thinking"]
+    q_o, q_t = results_strata["p_era6_qwen38_outward"], results_strata["p_era6_qwen38_thinking"]
+    r_t = results_strata["p_era7_glm53_return_thinking"]
+    token_z = {
+        "j_vs_p_outward_rather_than_z": two_prop_z(
+            j_o["modality_discourse_per_1k"]["rather_than_count"], j_o["prose_words"],
+            p_o["modality_discourse_per_1k"]["rather_than_count"], p_o["prose_words"],
+        ),
+        "j_vs_p_thinking_let_me_z": two_prop_z(
+            j_t["modality_discourse_per_1k"]["let_me_count"], j_t["prose_words"],
+            p_t["modality_discourse_per_1k"]["let_me_count"], p_t["prose_words"],
+        ),
+        "p_qwen38_vs_glm53f_thinking_let_me_z": two_prop_z(
+            q_t["modality_discourse_per_1k"]["let_me_count"], q_t["prose_words"],
+            p_t["modality_discourse_per_1k"]["let_me_count"], p_t["prose_words"],
+        ),
+        "p_qwen38_vs_return_glm_thinking_let_me_z": two_prop_z(
+            q_t["modality_discourse_per_1k"]["let_me_count"], q_t["prose_words"],
+            r_t["modality_discourse_per_1k"]["let_me_count"], r_t["prose_words"],
+        ),
+        "p_qwen38_vs_glm53f_outward_contraction_z": two_prop_z(
+            q_o["contractions"]["contracted"], q_o["contractions"]["contracted"] + q_o["contractions"]["uncontracted"],
+            p_o["contractions"]["contracted"], p_o["contractions"]["contracted"] + p_o["contractions"]["uncontracted"],
+        ),
+    }
+
+    # DeepSeek daily outward trajectory
+    ds_daily_bins: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for it in strata["p_era4_deepseek_outward"]:
+        ds_daily_bins[it["ts"][:10]].append(it)
+    ds_daily = {}
+    for day in sorted(ds_daily_bins):
+        dres = analyze_stratum(ds_daily_bins[day], compute_richness=False, compute_fw=False)
+        dres.pop("_token_counts", None); dres.pop("_per_entry", None); dres.pop("_fw_vec", None)
+        ds_daily[day] = {
+            "n_entries": dres["n_entries"],
+            "raw_words": dres["raw_words"],
+            "prose_words": dres["prose_words"],
+            "1sg_1k": dres["pronouns_per_1k"]["1sg"],
+            "1pl_1k": dres["pronouns_per_1k"]["1pl"],
+            "contr_ratio": dres["contractions"]["ratio"],
+            "cat_3_1k": dres["surface_per_1k_raw"]["cat_3_per_1k"],
+            "fairy_1k": dres["surface_per_1k_raw"]["fairy_per_1k"],
+            "rather_than_1k": dres["modality_discourse_per_1k"]["rather_than"],
+            "affirm_open_pct": dres["modality_discourse_per_1k"]["affirm_open_pct"],
+            "pushback_pct": dres["modality_discourse_per_1k"]["pushback_pct"],
+            "household_vocab_1k": dres["affect_metaphor_per_1k"]["household_vocab"],
+        }
+
+    print("Computing entrainment, MemFS 8-gram overlap, and essay MTLD sensitivity...")
+    entrainment = compute_entrainment(turn_pairs)
+    memfs_8gram = compute_memfs_8gram_overlap(strata, n_gram=8)
+    essay_mtld_sens = compute_essay_mtld_sensitivity(strata)
+
+    payload = {
+        "metadata": {
+            "pipeline_version": "round2_3resident_audited",
+            "function_words_100": fw_100,
+            "cleaning_manifest": manifest,
+            "era_metadata": build_era_metadata(),
+        },
+        "strata": results_strata,
+        "ge100_sensitivity": ge100_sens,
+        "paired_ratios": paired_ratios,
+        "keyness": keyness,
+        "stylometry_disjoint_ge15k": stylo_15k,
+        "stylometry_exploratory_ge5k_high_noise": stylo_5k,
+        "stylometry_chunks_5k": stylo_chunks,
+        "blind_classification": blind_cls,
+        "conversation_tests": conv_tests,
+        "token_level_z_upper_bounds_pseudoreplicated": token_z,
+        "entrainment": entrainment,
+        "memfs_8gram_overlap": memfs_8gram,
+        "essay_mtld_sensitivity": essay_mtld_sens,
+        "deepseek_daily_outward": ds_daily,
+    }
+    OUT_JSON.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print(f"Done! Wrote {OUT_JSON} ({OUT_JSON.stat().st_size:,} bytes).")
+
+
+if __name__ == "__main__":
+    main()
