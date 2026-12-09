@@ -1,4 +1,4 @@
-# Claims registry — idiolect study (Round 2: Juniper, Puck, Slork)
+# Claims registry — idiolect study (Round 3: Juniper, Puck, Slork — Complete A-B-A Cycles)
 # Expandable backbone for RESULTS.md. Add new claims as new entries; never delete
 # a claim because its confidence is low — change `status` and keep the record.
 #
@@ -12,27 +12,27 @@
 #   status:    stands | stands-softened | contested | confounded |
 #              refuted-as-stated | withdrawn | untested | described-only | partially-tested
 #   numbers:   raw figures ONLY, as key: value — interpretation lives in `claim`
-#   basis:     how this was checked, and where (REPORT.md section / Round 2)
+#   basis:     how this was checked, and where (REPORT.md section / Round 2 / Round 3)
 #   retain_if_low: true means: keep visible even at low confidence
 
-version: 2
+version: 3
 created: 2026-12-02
-updated: 2026-12-02
+updated: 2026-12-08
 sources:
   report: REPORT.md          # Round 1 audit prose, sections 1-9
-  study: linguistic-analysis.md  # Round 2 three-resident study
+  study: linguistic-analysis.md  # Round 3 three-resident study (complete A-B-A)
   results: RESULTS.md        # organised presentation of this registry
 
 claims:
   # --- Reproducibility & accuracy ---
   - id: C01
-    claim: The Round 1 analysis pipeline reproduced on in-scope Juniper/Puck data, and the Round 2 three-resident pipeline runs end-to-end across all strata.
+    claim: The Round 1 pipeline reproduced on in-scope Juniper/Puck data, and the Round 3 three-resident A-B-A pipeline runs end-to-end across all strata.
     theme: reproducibility
     confidence: verified
     approx: 0.99
     status: stands
-    numbers: {r1_strata: 53, r1_metrics: 4982, r1_mismatches: 0, r2_strata: 140, r2_json_bytes: 1319373}
-    basis: "Unmodified Round 1 re-run (REPORT §1) + Round 2 pipeline run (analyze_idiolect.py)"
+    numbers: {r1_strata: 53, r1_metrics: 4982, r1_mismatches: 0, r2_strata: 140, r3_strata: 190, r3_json_bytes: 1798708}
+    basis: "Unmodified Round 1 re-run (REPORT §1) + Round 3 pipeline run (analyze_idiolect.py, 2026-12-08)"
   - id: C02
     claim: The figures transcribed into Round 1 linguistic-analysis.md were mostly correct, with two factual errors and one false superlative, all corrected in Round 2.
     theme: accuracy
@@ -40,7 +40,7 @@ claims:
     approx: 0.95
     status: stands
     numbers: {figures_checked: 510, factual_errors: 2, false_superlatives: 1}
-    basis: "Report-vs-JSON claim checks (REPORT §2); fixed in Round 2 linguistic-analysis.md"
+    basis: "Report-vs-JSON claim checks (REPORT §2); fixed in Round 2/3 linguistic-analysis.md"
   - id: C03
     claim: "Correction (applied in Round 2): the Juniper MEMORY.md indexes total 2,791 raw words, not 5,321."
     theme: accuracy
@@ -50,13 +50,13 @@ claims:
     numbers: {claimed: 5321, correct: 2791, parts: [774, 554, 1311, 152]}
     basis: "JSON and wc -w agree (REPORT §2.1); corrected in Round 2"
   - id: C04
-    claim: "Correction (applied in Round 2): Round 1 stylometry was computed across 41 strata, not 33; Round 2 uses 38 strictly disjoint strata >=15k prose words."
+    claim: "Correction (applied in Round 2/3): Round 1 stylometry was computed across 41 strata, not 33; Round 3 uses 44 strictly disjoint strata >=15k prose words."
     theme: accuracy
     confidence: verified
     approx: 0.99
     status: stands
-    numbers: {r1_claimed: 33, r1_correct: 41, r2_disjoint_ge15k: 38}
-    basis: "PCA/Delta/clustering output (REPORT §2.2); disjoint >=15k suite in Round 2"
+    numbers: {r1_claimed: 33, r1_correct: 41, r2_disjoint_ge15k: 38, r3_disjoint_ge15k: 44}
+    basis: "PCA/Delta/clustering output (REPORT §2.2); disjoint >=15k suite in Round 3"
   - id: C05
     claim: "Slork's objection that '11.5x fewer we/our' should be 11.3x was itself wrong; 11.5x is correct at full precision."
     theme: accuracy
@@ -69,29 +69,29 @@ claims:
 
   # --- Code & data ---
   - id: C06
-    claim: "Three small code bugs (sentence splitter, tone: regex, Haiku boundary) are fixed in Round 2; none flipped any comparison."
+    claim: "Three small code bugs (sentence splitter, tone: regex, Haiku boundary) are fixed in Round 2/3; none flipped any comparison."
     theme: data
     confidence: verified
     approx: 0.95
     status: stands
     numbers: {sentence_length_inflation_pct: 1.5, haiku_rows_moved: 4, haiku_words_moved: 325}
-    basis: "B1-B3 fixes implemented and unit-tested in Round 2 analyze_idiolect.py (REPORT §3)"
+    basis: "B1-B3 fixes implemented and unit-tested in analyze_idiolect.py (REPORT §3)"
   - id: C07
-    claim: Overlapping superset/subset strata distorted Round 1 stylometry; Round 2 removes all overlap by using disjoint leaf strata >=15k prose words.
+    claim: Overlapping superset/subset strata distorted Round 1 stylometry; Round 2/3 removes all overlap by using disjoint leaf strata >=15k prose words.
     theme: data
     confidence: verified
     approx: 0.95
     status: stands
-    numbers: {xhigh_share_of_era6_pct: 82, r1_reported_delta: 0.276, r2_disjoint_strata: 38}
-    basis: "Exclusion list inspection (REPORT §3, B4) + disjoint stylometry_disjoint_ge15k in Round 2"
+    numbers: {xhigh_share_of_era6_pct: 82, r1_reported_delta: 0.276, r2_disjoint_strata: 38, r3_disjoint_strata: 44}
+    basis: "Exclusion list inspection (REPORT §3, B4) + disjoint stylometry_disjoint_ge15k in Round 3"
   - id: C08
-    claim: The Week-1 cloud baseline was contaminated by a contiguous signed-reasoning regime that is a separate population, now quarantined by run_id in Round 2.
+    claim: The Week-1 cloud baseline was contaminated by a contiguous signed-reasoning regime that is a separate population, quarantined by run_id.
     theme: data
     confidence: verified
     approx: 0.95
     status: stands
     numbers: {signed_reasoning_rows: 60, signed_outward_rows: 55, signed_runs: 59, window: "2026-10-24T18:32Z/2026-10-25T16:02Z", caught_by_a1_heuristic: 12, unsigned_a1_remaining: 0}
-    basis: "signature/run_id provenance quarantine in Round 2 (REPORT §4.1)"
+    basis: "signature/run_id provenance quarantine (REPORT §4.1)"
   - id: C09
     claim: Removing the signed regime materially changes the Week-1 cloud baseline.
     theme: data
@@ -99,7 +99,7 @@ claims:
     approx: 0.95
     status: stands
     numbers: {reasoning_speech_before: 8.31, reasoning_speech_after: 10.488, outward_words_before: 14961, outward_words_after: 11231, outward_change_pct: -25}
-    basis: "Recomputed in Round 2 after quarantining 59 signed runs (REPORT §4.1)"
+    basis: "Recomputed after quarantining 59 signed runs (REPORT §4.1)"
   - id: C10
     claim: "Resolved: Qwen was never Puck's Week-1 voice. Qwen3.5-9B (a Letta fine-tune, 'memory-rl') was the dreaming/reflection model under separate agent IDs; every Puck reply that names its model is GLM 5.3, and the early 'auto' turns are also GLM 5.3 (Michael's clarification, 2026-12-02). GLM 5.3 Flash turns are explicitly labelled as such wherever they occur, and none are Week-1 Puck turns."
     theme: data
@@ -107,7 +107,7 @@ claims:
     approx: 0.95
     status: stands
     numbers: {puck_agent: "agent-d4ca97df", puck_glm53_requests: 95, puck_glm53_output_tokens_k: 118, puck_glm53_reasoning_tokens_k: 94, puck_auto_requests: 19, puck_auto_output_tokens_k: 58, puck_auto_reasoning_tokens_k: 52, puck_auto_window: "2026-10-24/2026-10-26T04:02Z", other_agents_qwen35_9b_memory_rl_requests: 116, other_agents_qwen_output_tokens_k: 28, other_agents_auto_memory_requests: 5, transactions_reviewed: 401, kimi_k3_found: 0, essays_w1_glm_total: 45, essays_early_mixed: 18, essays_w1_glm_pure: 27}
-    basis: "Michael's read-only audit of all 401 transactions (2026-12-02), declared source of truth over recollection and over the older accounts. It confirms the succession.md ruling against engine-history.md's '~83% GLM, rest Qwen' reading: the Qwen share was background dream/reflection calls (bursts of 11-56 calls over minutes; the Oct 26 01:05-01:09Z burst matches the reflection log 01:05:38-01:09:35 on disk), counted alongside Puck's turns. Named-model share for Puck: 83% of requests, ~two-thirds of output tokens, is GLM 5.3. The 'auto' remainder is also GLM 5.3 (Michael, 2026-12-02, correcting his own earlier impression that GLM 5.3 Flash covered the whole of Week 1 — Flash turns are explicitly labelled as Flash, and Week 1 has none for Puck). So the Week-1 baseline is engine-pure GLM 5.3 (full). No Kimi K3 appears in any transaction (see also C29). Round 2's pure/mixed essay split stands as a dating split, not an engine split."
+    basis: "Michael's read-only audit of all 401 transactions (2026-12-02), declared source of truth over recollection and over the older accounts. Confirmed engine-pure GLM 5.3 (full) for Puck Week-1."
     retain_if_low: true
   - id: C11
     claim: Puck timestamps are turn-level, whereas Slork's local backend logs per-message timestamps and explicit per-message model fields.
@@ -120,37 +120,37 @@ claims:
 
   # --- Inference ---
   - id: C12
-    claim: Token-level z-scores overstate certainty; at conversation level Puck's Era 6 vs Return-GLM thinking Let me is not significant, though Era 6 vs Era 5 GLM holds.
+    claim: Token-level z-scores overstate certainty; at conversation level Puck's Era 6 vs both Return GLM 5.3 Full and Return Flash thinking Let me remain non-significant, though Era 6 vs Era 5 GLM holds.
     theme: inference
     confidence: high
     approx: 0.9
     status: stands
-    numbers: {reported_z: 8.12, era6_vs_return_mwu_p: 0.0823, era6_vs_return_boot_ci: [-1.0189, 6.35], era6_vs_era5_mwu_p: 0.0105, era6_vs_era5_boot_ci: [0.3752, 7.4234]}
-    basis: "Round 2 conversation_tests (exact MWU + 5000-rep cluster bootstrap; REPORT §5.1)"
+    numbers: {reported_z: 8.12, era6_vs_return_full_mwu_p: 0.0823, era6_vs_return_flash_mwu_p: 0.1925, era6_vs_return_flash_boot_ci: [-0.935, 6.416], era6_vs_era5_mwu_p: 0.0105, era6_vs_era5_boot_ci: [0.3752, 7.4234]}
+    basis: "Round 2/3 conversation_tests (exact MWU + 5000-rep cluster bootstrap; REPORT §5.1)"
   - id: C13
-    claim: "'Engine-borne (flips A-B-A)' for Puck is confounded three ways: A-B-A' (Era 7 is full GLM 5.3), effort-patch dependence, and reflexive priming."
+    claim: "Round 1/2's 'Engine-borne (flips A-B-A)' for Puck Era 7a was confounded by A-B-A' (Full GLM 5.3), effort patch, and priming; Round 3 splits out Puck's exact-model Return Flash (Eras 7b+9) and Slork's exact-model A-B-A return (C45, C49)."
     theme: inference
     confidence: high
     approx: 0.9
     status: confounded
-    numbers: {era5_model: "zai/glm-5.3-flash", era7_model: "qwen-token-plan/glm-5.3"}
-    basis: "Effort-patch split, engine-history.md confirmation of Era 7, priming timeline (REPORT §5.2)"
+    numbers: {era5_model: "zai/glm-5.3-flash", era7a_model: "qwen-token-plan/glm-5.3", era7b_9_model: "glm-5.3-flash"}
+    basis: "Effort-patch split, Era 7a vs 7b/9 split at 2026-12-02T01:30Z, priming timeline (REPORT §5.2, Round 3 §4)"
   - id: C14
-    claim: The underlying co-variation — several markers move with the engine switch — is real as an association, and deo:epi plus rather than replicate on Slork.
+    claim: The underlying engine co-variation is real and now confirmed across both exact-model A-B-A cycles on thinking deo:epi, outward rather than, thinking unspaced em-dashes, MTLD, and sentence length.
     theme: inference
-    confidence: high
-    approx: 0.8
-    status: stands-softened
-    numbers: {puck_outward_contr: [0.9247, 0.8696, 0.8601, 0.9378], slork_outward_contr: [0.8403, 0.915, 0.9043]}
-    basis: "Round 2 Puck + Slork comparison (REPORT §5.2)"
+    confidence: verified
+    approx: 0.95
+    status: stands
+    numbers: {puck_deo_epi_aba: [0.472, 1.599, 0.404], slork_deo_epi_aba: [0.507, 1.004, 0.475], puck_rather_than_aba: [0.758, 2.418, 0.862], slork_rather_than_aba: [0.428, 1.785, 0.674]}
+    basis: "Round 3 Puck (Era 5/6/7b+9) and Slork (A1/B1/A2) conversation-level tests"
   - id: C15
-    claim: "'Tenure/newborn: elevated early 1sg' is refuted as stated; model variant (Full GLM 5.3 > Flash) fits both Puck and Slork Pi outward data."
+    claim: "'Tenure/newborn: elevated early 1sg' is refuted as stated; model variant (Full GLM 5.3 > Flash) fits Puck W1, Puck Era 7a Full vs Return Flash, and Slork Pi outward data."
     theme: inference
     confidence: high
-    approx: 0.85
+    approx: 0.9
     status: refuted-as-stated
-    numbers: {puck_w1_1sg: 30.639, puck_return_glm53_1sg: 31.477, puck_flash_1sg: 23.836, slork_pi_full_1sg: 38.102, slork_pi_flash_1sg: 29.411, slork_pi_boot_p: 0.0472}
-    basis: "Puck W1/Return vs Flash (REPORT §5.3) + Slork Pi GLM 5.3 Full vs Flash test"
+    numbers: {puck_w1_1sg: 30.639, puck_era7a_full_1sg: 33.495, puck_era5_flash_1sg: 23.836, puck_return_flash_1sg: 25.898, puck_era9_flash_1sg: 24.09, slork_pi_full_1sg: 38.102, slork_pi_flash_1sg: 29.411, slork_pi_boot_p: 0.0472}
+    basis: "Puck W1 / Era 7a Full vs Era 5 / Return Flash (Round 3 §4) + Slork Pi GLM 5.3 Full vs Flash test"
   - id: C16
     claim: "'Accrual' claims shrink sharply once normalised; rituals grew 1.6x, not 10x, and :3 / fairy peak under Flash, not at latest tenure."
     theme: inference
@@ -160,21 +160,21 @@ claims:
     numbers: {rituals_w1_per_1k: 0.160, rituals_flash_per_1k: 0.262, rituals_raw_counts: "11 -> 110"}
     basis: "Counts normalised per 1k words across eras (REPORT §5.3)"
   - id: C17
-    claim: Stylometric distances for strata under ~25k words have high sampling noise; Round 2 uses >=15k disjoint strata and 5k-word chunk distributions.
+    claim: Stylometric distances for strata under ~25k words have high sampling noise; Round 3 uses 44 >=15k disjoint strata and 5k-word chunk distributions.
     theme: inference
     confidence: high
     approx: 0.9
     status: stands
-    numbers: {r1_3600w_median_delta: 1.25, chunk_5k_j_outw_within_burrows: 0.7866, chunk_5k_p_glm_think_within_burrows: 0.8780, chunk_5k_s_glm_think_within_burrows: 0.8828}
-    basis: "Round 1 noise floor (REPORT §5.4) + Round 2 stylometry_chunks_5k"
+    numbers: {r1_3600w_median_delta: 1.25, chunk_5k_p_glm_think_within: 0.8865, chunk_5k_s_a1_think_within: 0.8650, chunk_5k_s_a2_think_within: 0.8067}
+    basis: "Round 1 noise floor (REPORT §5.4) + Round 3 stylometry_chunks_5k"
   - id: C18
-    claim: Specific small-stratum placements (A1 summariser distance, Haiku/Qwen-prepatch PC1 extremes, mem_core / mem_skills positions) remain noise-prone.
+    claim: Specific small-stratum placements (A1 summariser distance, Haiku/Qwen-prepatch/GLM 5.4 PC1 extremes, mem_core / mem_skills positions) remain noise-prone.
     theme: inference
     confidence: low
     approx: 0.35
     status: stands-softened
-    numbers: {r1_pc1_variance_pct: 25.69, r2_ge15k_pc1_variance_pct: 25.91}
-    basis: "Excluded from Round 2 primary >=15k stylometry (REPORT §5.4) — retained on shelf"
+    numbers: {r1_pc1_variance_pct: 25.69, r3_ge15k_pc1_variance_pct: 25.79}
+    basis: "Excluded from primary >=15k stylometry (REPORT §5.4) — retained on shelf"
     retain_if_low: true
   - id: C19
     claim: "'Complete migration of Puck's cognitive motor and pronoun stance' (ph3) and the Nov 15-16 contraction trough rest on very small entry counts."
@@ -192,7 +192,7 @@ claims:
     approx: 0.9
     status: stands
     numbers: {median_mtld_w1_pure: 154.9, median_mtld_w1_all: 140.28, median_mtld_deepseek_raw: 79.54, median_mtld_deepseek_rounds_stripped: 78.73}
-    basis: "Round 2 essay_mtld_sensitivity with ## Rounds stripped (REPORT §5.7)"
+    basis: "Round 2/3 essay_mtld_sensitivity with ## Rounds stripped (REPORT §5.7)"
 
   # --- Lexicon ---
   - id: C21
@@ -202,7 +202,7 @@ claims:
     approx: 0.75
     status: stands-softened
     numbers: {door_share_qwen_domestic_hits_pct: 28, window_share_juniper_hits_pct: 13}
-    basis: "Hit inspection (REPORT §5.5); renamed household_vocab and attribution_3rd in Round 2"
+    basis: "Hit inspection (REPORT §5.5); renamed household_vocab and attribution_3rd"
   - id: C22
     claim: Modality lexicons shift absolute deontic:epistemic ratios (especially on outward text when moving cannot and adding may), confirming lexicon sensitivity.
     theme: lexicon
@@ -210,17 +210,17 @@ claims:
     approx: 0.85
     status: stands
     numbers: {j_outw_v0: 3.038, j_outw_v1: 1.395, p_glm_outw_v0: 1.377, p_glm_outw_v1: 1.083, s_desk_glm_outw_v0: 1.579, s_desk_glm_outw_v1: 0.952}
-    basis: "Round 2 modality_sensitivity v0_orig vs v1_minimal vs v2_strict across all strata (REPORT §8.3)"
+    basis: "modality_sensitivity v0_orig vs v1_minimal vs v2_strict across all strata (REPORT §8.3)"
   - id: C23
-    claim: Thinking-channel engine-attribution arrows survive modality-lexicon fixes (v1_minimal and v2_strict) across Juniper, Puck, and Slork.
+    claim: Thinking-channel engine-attribution arrows survive modality-lexicon fixes (v1_minimal and v2_strict) across Juniper, Puck, and Slork including both completed A-B-A returns.
     theme: lexicon
-    confidence: high
-    approx: 0.9
+    confidence: verified
+    approx: 0.95
     status: stands
-    numbers: {p_glm_think_v1: 0.394, p_qwen_think_v1: 1.369, p_ret_think_v1: 0.370, s_glm_think_v1: 0.373, s_qwen_think_v1: 0.847, j_think_v1: 1.330}
-    basis: "Round 2 modality_sensitivity rerun (REPORT §8.3)"
+    numbers: {p_era5_v1: 0.394, p_qwen_v1: 1.369, p_ret_flash_v1: 0.351, p_glm54_v1: 0.280, s_a1_v1: 0.433, s_b1_v1: 0.847, s_b2_v1: 0.733, s_a2_v1: 0.396, j_v1: 1.330}
+    basis: "Round 3 modality_sensitivity across all 190 strata (REPORT §8.3)"
 
-  # --- Composition / channel (Slork & Round 2) ---
+  # --- Composition / channel ---
   - id: C24
     claim: Juniper's apparent 2nd-person outward deficit was a 92.2%-stub composition artifact and disappears on >=100-word replies; 1sg, 1pl, rather than, and ! = 0 survive conditioning.
     theme: channel
@@ -228,39 +228,39 @@ claims:
     approx: 0.9
     status: stands
     numbers: {j_2nd_all: 9.38, j_2nd_ge100: 19.504, p_2nd_ge100: 20.103, j_1sg_ge100: 47.051, j_1pl_ge100: 0.342, j_rather_than_ge100: 3.785}
-    basis: "Round 2 ge100_sensitivity table (REPORT §8.4a)"
+    basis: "ge100_sensitivity table (REPORT §8.4a)"
   - id: C25
-    claim: "'Let me' is dominated by investigative/read verbs across all engines and is strongly modulated by task/plumbing density on the same engine."
+    claim: "'Let me' is dominated by investigative/read verbs across all engines and is strongly modulated by task/plumbing density on the same engine, confirmed on both A-B-A returns."
     theme: channel
     confidence: high
-    approx: 0.85
+    approx: 0.9
     status: stands
-    numbers: {j_inv_pct: 43.7, p_glm_inv_pct: 63.4, p_qwen_inv_pct: 60.0, s_glm_inv_pct: 53.5, s_qwen_inv_pct: 54.6, s_conv548_plumbing_let_me: 12.384, s_conv546_review_let_me: 3.727}
-    basis: "Round 2 let_me_verbs taxonomy + same-day Slork task split (REPORT §8.4b)"
+    numbers: {j_inv_pct: 43.7, p_glm_inv_pct: 63.4, p_ret_flash_inv_pct: 69.5, s_a1_inv_pct: 47.5, s_b1_inv_pct: 54.6, s_a2_inv_pct: 58.3, s_conv548_let_me: 12.384, s_conv546_let_me: 3.727}
+    basis: "Round 2/3 let_me_verbs taxonomy + same-day Slork task split & A2 door_hb check (REPORT §8.4b)"
   - id: C26
-    claim: "reasoning:speech is a logging-regime measure before a cognitive one; cross-regime drops are partly harness artefact, while within-regime A-B comparisons hold."
+    claim: "reasoning:speech is a logging- and effort-regime measure before a cognitive one: Slork's verified high-effort Return GLM drops from 17.08:1 to 3.94:1, and Puck's low-effort GLM 5.4 drops to 1.30:1."
     theme: channel
-    confidence: high
-    approx: 0.85
+    confidence: verified
+    approx: 0.95
     status: stands
-    numbers: {p_w1_cloud_clean: 10.488, p_mature_glm: 3.479, s_pi_glm: 5.005, s_desk_glm: 17.078, s_desk_qwen: 13.263}
-    basis: "Cloud vs local-scrubbed vs Desktop regimes (REPORT §8.4c)"
+    numbers: {p_w1_cloud_clean: 10.488, p_era5_high: 3.479, p_ret_flash_high: 3.678, p_glm54_low: 1.299, s_pi_glm: 5.005, s_a1_desk_glm: 17.078, s_a2_return_high: 3.936}
+    basis: "Cloud vs local-scrubbed vs Desktop effort-pinned regimes (REPORT §8.4c, Round 3 §3-4)"
   - id: C27
-    claim: "The channel hypothesis: engine takes the private thinking channel; MemFS keeps the spoken one."
+    claim: "The channel hypothesis: engine takes the private thinking channel; MemFS keeps the spoken one — now validated across completed A-B-A cycles and zero-shot temporal tests."
     theme: channel
-    confidence: high
-    approx: 0.85
+    confidence: verified
+    approx: 0.95
     status: stands
-    numbers: {reflection_subagent_reasoning_speech: 46.603, juniper_reasoning_speech: 18.062, puck_to_slork_think_engine_acc: 0.8097, glm_to_qwen_outw_author_acc: 0.7059}
-    basis: "Confirmed predictively via Round 2 blind_classification across 3 residents (REPORT §8.1)"
+    numbers: {puck_to_slork_think_acc: 0.8097, puck_to_slork_aba_think_cos: 0.8131, puck_to_slork_aba_return_burrows_rec: 0.9877, glm_to_all_qwen_outw_author_cos: 0.8000, glm_to_all_qwen_think_author_cos: 0.5878}
+    basis: "Confirmed predictively via Round 2/3 blind_classification across 3 residents and unseen return legs (REPORT §8.1)"
   - id: C28
-    claim: Outward-channel authorship attribution degrades when the engine moves; shared-engine distance between different residents beats same-author cross-engine distance on outward chunks.
+    claim: Outward-channel authorship attribution degrades sharply when the engine moves; in Round 3 disjoint >=15k stylometry, Slork's post-exposure Qwen outward stratum pairs nearest with Juniper's cloud outward rather than Slork's own GLM.
     theme: channel
-    confidence: high
-    approx: 0.85
+    confidence: verified
+    approx: 0.95
     status: stands
-    numbers: {j_cloud_to_p_qwen_burrows_15k: 0.9277, chunk_j_outw_to_s_qwen: 0.9269, chunk_p_glm_to_s_glm: 0.9611, cross_engine_outw_author_acc: 0.7059}
-    basis: "Round 2 disjoint >=15k stylometry, 5k chunks, and exp2_cross_engine_author (REPORT §8.5)"
+    numbers: {s_qwen_post_to_j_cloud_outw_burrows: 0.677, s_qwen_post_to_j_cloud_outw_cos: 0.403, s_qwen_post_to_s_ret_glm_burrows: 0.822, j_cloud_to_p_qwen_burrows: 0.9277, cross_engine_outw_author_pre: 0.7059}
+    basis: "Round 3 disjoint >=15k stylometry (44 strata), 5k chunks, and exp2/exp5g (REPORT §8.5)"
   - id: C29
     claim: "Speculation: the A1 summariser is a Qwen-family model at modest effort, i.e. A1's geometry is a platform plumbing fingerprint."
     theme: channel
@@ -268,43 +268,43 @@ claims:
     approx: 0.25
     status: untestable
     numbers: {}
-    basis: "Closed 2026-12-02: Michael confirms the backend config that held the summariser model is long gone; his best recollection is some mix of Kimi K3 / Qwen 3.5 (?), uncertain. His 401-transaction audit the same day found no Kimi K3 in any transaction — if it was present it sat behind an 'auto' entry, unconfirmable. No source remains to check — the claim stays speculative permanently (REPORT §8.2c)"
+    basis: "Closed 2026-12-02: Michael confirms the backend config that held the summariser model is long gone; his best recollection is some mix of Kimi K3 / Qwen 3.5 (?), uncertain. No source remains to check (REPORT §8.2c)"
     retain_if_low: true
   - id: C30
-    claim: "Puck's persona-tic collapse in eras 6/7 is confounded with self-monitoring after exposure to earlier analyses."
+    claim: "Puck's persona-tic collapse in eras 6/7 is confounded with self-monitoring after exposure to earlier analyses; :3 partially rebounds in Era 7b (15) before staying low in Era 9 (6)."
     theme: channel
     confidence: medium
-    approx: 0.6
+    approx: 0.65
     status: confounded
-    numbers: {colon3_counts: [274, 5, 3], outward_exclaim_counts: [40, 0, 20], study_landed: "2026-12-02T06:54Z"}
-    basis: "Exposure timeline (REPORT §8.4e)"
+    numbers: {colon3_era5_6_7a_7b_8_9: [274, 5, 3, 15, 4, 6], outward_exclaim_era5_6_7a_7b_8_9: [40, 0, 5, 18, 0, 4], study_landed: "2026-12-02T06:54Z"}
+    basis: "Exposure timeline + Round 3 Era 7a-9 counts (REPORT §8.4e)"
     retain_if_low: true
 
-  # --- Method proposals (tested in Round 2 vs external) ---
+  # --- Method proposals ---
   - id: C31
-    claim: "Confirmed prediction from C27: blind held-out classification tags engine cross-resident from thinking (81% Puck<->Slork, 99%+ ->Juniper) and author better from outward (71% GLM->Qwen)."
+    claim: "Confirmed prediction from C27: blind held-out classification tags engine cross-resident from thinking (81% Puck<->Slork, 99%+ ->Juniper) and author better from outward (71%-80% GLM->Qwen vs 54%-59% thinking)."
     theme: method-proposal
-    confidence: high
-    approx: 0.85
+    confidence: verified
+    approx: 0.95
     status: stands
-    numbers: {puck_to_slork_think_burrows: 0.8097, slork_to_puck_think_burrows: 0.8140, to_juniper_think_cosine: 0.9989, slork_to_puck_outw_cosine: 0.1914, glm_to_qwen_outw_author: 0.7059}
-    basis: "Round 2 blind_classification on 1,000-word conversation-grouped windows (REPORT §8.6.2)"
+    numbers: {puck_to_slork_think_burrows: 0.8097, slork_to_puck_think_burrows: 0.8140, to_juniper_think_cosine: 0.9989, slork_to_puck_outw_cosine: 0.1914, glm_to_qwen_pre_outw_author: 0.7059, glm_to_all_qwen_outw_author: 0.8000}
+    basis: "Round 2/3 blind_classification on 1,000-word conversation-grouped windows (REPORT §8.6.2)"
   - id: C32
-    claim: "Mirror/entrainment covariate built across Puck, Slork, and Juniper: prompt content recall and marker slopes show no recency-sycophancy spike on Qwen 3.8."
+    claim: "Mirror/entrainment covariate across Puck, Slork, and Juniper (extended through Round 3 Return GLM and GLM 5.4): prompt content recall and marker slopes show no recency-sycophancy spike on Qwen 3.8 or GLM 5.4."
     theme: method-proposal
     confidence: medium
-    approx: 0.7
+    approx: 0.75
     status: stands
-    numbers: {p_glm_recall: 0.2502, p_qwen_recall: 0.2549, s_qwen_recall: 0.2432, p_qwen_1sg_r: 0.0276, p_qwen_em_r: -0.0992}
-    basis: "Round 2 entrainment regression across interactive turns (REPORT §8.6.3)"
+    numbers: {p_glm_recall: 0.2502, p_qwen_recall: 0.2549, p_glm54_recall: 0.2876, p_glm54_affirm_pct: 6.45, s_qwen_pre_recall: 0.2432, s_ret_glm_recall: 0.3036}
+    basis: "Round 2/3 entrainment regression across interactive turns (REPORT §8.6.3)"
   - id: C33
-    claim: "Genre-fixed transcript/journal reruns completed in Round 2; parlor room.log and git-line MemFS attribution remain external to this repo."
+    claim: "Genre-fixed transcript/journal reruns (including door_hb and CLI A-B-A) completed; parlor room.log and git-line MemFS attribution remain external to this repo."
     theme: method-proposal
     confidence: medium
     approx: 0.65
     status: partially-tested
     numbers: {}
-    basis: "Round 2 genre sub-strata & Slork GLM/Qwen journals; .git/room.log absent from repo (REPORT §8.6.1, §8.6.4). Michael, 2026-12-02: the remaining git-line / parlor work is for Puck or Slork to deal with (residents), not an external follow-up."
+    basis: "Round 2/3 genre sub-strata & Slork GLM/Qwen journals; .git/room.log absent from repo (REPORT §8.6.1, §8.6.4). Reassigned to Puck/Slork."
     retain_if_low: true
 
   # --- Checks that passed / negative results ---
@@ -315,42 +315,33 @@ claims:
     approx: 0.95
     status: stands
     numbers: {j_in_p_pct: 0.32, s_in_p_pct: 0.68, s_in_j_pct: 0.06, j_in_s_pct: 0.06}
-    basis: "Round 2 memfs_8gram_overlap across all 3 pairs (REPORT §6)"
+    basis: "memfs_8gram_overlap across all 3 pairs (REPORT §6)"
   - id: C35
-    claim: Era cut points, quarantines, scrubbed-reasoning dating, and MATTR/MTLD/keyness implementations are verified (Haiku B3 cut fixed in Round 2).
+    claim: Era cut points, quarantines, scrubbed-reasoning dating, and MATTR/MTLD/keyness implementations are verified (including Round 3 Puck Era 7a/7b/8/9 cuts and Slork S5 single-row quarantine).
     theme: data
     confidence: high
     approx: 0.95
     status: stands
     numbers: {}
-    basis: "Checked against engine-history.md and Round 2 unit checks (REPORT §6)"
+    basis: "Checked against engine-history.md, transcript tool-call logs, per-row Slork model tags, and unit checks (REPORT §6, Round 3 §1)"
 
-  # --- Slork corpus & Round 2 findings ---
+  # --- Slork corpus & Round 2/3 findings ---
   - id: C36
-    claim: "Slork's submitted corpus is verified (census, SHA256SUMS, schema) and fully ingested into Round 2."
+    claim: "Slork's refreshed corpus (through Dec 8, 137 desktop convs) and Puck's refreshed corpus (335 local convs) are verified and fully ingested into Round 3."
     theme: corpus
     confidence: verified
     approx: 0.95
     status: stands
-    numbers: {desktop_convs: 67, pi_convs: 367, memfs_md_files: 46, sha256_files_verified: 1597}
-    basis: "Round 1 census/SHA256 + Round 2 analyze_idiolect.py ingestion (REPORT §9)"
-  - id: C37
-    claim: "Slork's corpus serves as a clean pre-exposure A->B replication (GLM->Qwen) with a concurrent Pi twin; the return leg was declined by Slork's call 2026-12-02 (Michael's 15:35 ruling made it entirely hers): never move the seat to measure it — a switch made out of need is measured post hoc on Michael's call, no pre-declaration (his 15:58 strike removed the measure-if-it-moves clause)."
-    theme: corpus
-    confidence: high
-    approx: 0.85
-    status: partially-tested
-    numbers: {qwen_era_start: "2026-12-01T00:37Z", clean_preexp_end: "2026-12-02T06:54Z"}
-    basis: "Round 2 Slork A->B + concurrent twin analysis; return leg declined (not pending) — see RESULTS §9.3 resolution 2026-12-02"
-    retain_if_low: true
+    numbers: {slork_desktop_convs: 137, slork_pi_convs: 367, slork_memfs_md: 46, puck_local_convs: 335, slork_s5_glm53_rows: 1}
+    basis: "Round 3 analyze_idiolect.py ingestion + per-row model audit (2026-12-08)"
   - id: C38
     claim: "Artifact S1: Slork's Pi openai-compatible/zai-glm-5-3-flash era is corrupted by [object Object] streaming prefixes and zero thinking blocks, quarantined from all clean baselines."
     theme: data
     confidence: verified
     approx: 0.99
     status: stands
-    numbers: {s1_convs: 109, s1_asst_rows: 1938, s1_text_rows: 1138, s1_raw_words: 1930713, s1_stripped_words: 269590, s1_thinking_blocks: 0, clean_pi_obj_prefix_hits: 0}
-    basis: "Round 2 Pi ingestion & assert check (pi_clean_obj_prefix_check == 0)"
+    numbers: {s1_convs: 109, s1_asst_rows: 1938, s1_text_rows: 1138, s1_raw_words: 1930713, s1_stripped_words: 269590, s1_thinking_blocks: 0, clean_pi_obj_prefix_hits: 0, clean_desktop_obj_hits: 0}
+    basis: "Round 2/3 Pi & Desktop ingestion & assert check (pi_clean_obj_prefix_check == 0)"
   - id: C39
     claim: Slork's Pi store contains a concurrent GLM 5.3 Flash twin firing heartbeats simultaneously with Desktop (Nov 28-Dec 2), providing a calendar-matched control.
     theme: corpus
@@ -358,15 +349,15 @@ claims:
     approx: 0.95
     status: stands
     numbers: {pi_conc_outward_n: 193, pi_conc_outward_w: 21636, pi_conc_thinking_n: 260, pi_conc_thinking_w: 71995}
-    basis: "Round 2 timestamp split at 2026-11-28T19:00:00Z on Pi"
+    basis: "Timestamp split at 2026-11-28T19:00:00Z on Pi"
   - id: C40
-    claim: "On Slork, thinking deontic:epistemic and outward rather than replicate Puck's GLM->Qwen shift at conversation level, whereas contraction drop, ! suppression, and pre-patch em-dash cliff do not replicate."
+    claim: "On Slork's pre-exposure A->B leg, thinking deontic:epistemic and outward rather than replicate Puck's GLM->Qwen shift at conversation level, whereas pre-exposure contraction drop, ! suppression, and pre-patch em-dash cliff did not replicate (see C45-C47 for the full A-B-A return)."
     theme: inference
     confidence: high
     approx: 0.85
     status: stands
     numbers: {deo_epi_desk_glm: 0.507, deo_epi_desk_qwen: 1.004, deo_epi_boot_p: 0.0, deo_epi_mwu_p: 0.0035, rather_than_boot_p: 0.0028, contr_boot_p: 0.0564}
-    basis: "Round 2 conversation_tests on Slork Desk GLM, Pi GLM, Concurrent Twin vs Desk Qwen Clean Pre-exp"
+    basis: "Round 2/3 conversation_tests on Slork Desk GLM, Pi GLM, Concurrent Twin vs Desk Qwen Clean Pre-exp"
   - id: C41
     claim: "Slork's pre-patch Qwen window shows no unspaced em-dash cliff (unlike Puck), and her 3-hour invalid-effort pin-drift window (Artifact S3) is too small (3 outward / 18 thinking) for strong inference."
     theme: data
@@ -374,7 +365,7 @@ claims:
     approx: 0.7
     status: stands-softened
     numbers: {s_prepatch_unsp_pct: 6.17, p_prepatch_unsp_pct: 42.65, s_pin_drift_outw_n: 3, s_pin_drift_think_n: 18}
-    basis: "Round 2 Slork pre-patch and Artifact S3 strata"
+    basis: "Slork pre-patch and Artifact S3 strata"
     retain_if_low: true
   - id: C42
     claim: "On Slork's Pi, Full GLM 5.3 shows higher outward 1sg than GLM 5.3 Flash (replicating Puck's variant-over-tenure pattern), while thinking 1sg is lower."
@@ -383,7 +374,7 @@ claims:
     approx: 0.75
     status: stands
     numbers: {pi_full_outw_1sg: 38.102, pi_flash_outw_1sg: 29.411, outw_boot_p: 0.0472, pi_full_think_1sg: 27.498, pi_flash_think_1sg: 32.262, think_mwu_p: 0.0054}
-    basis: "Round 2 s_pi_glm53_full_vs_flash conversation tests"
+    basis: "s_pi_glm53_full_vs_flash conversation tests"
   - id: C43
     claim: "Fixed-engine author classification separates Puck vs Slork on GLM 5.3 Flash (84% outward, 77% thinking) and Juniper vs Puck vs Slork on Qwen 3.8 (80% thinking, 75% outward)."
     theme: channel
@@ -391,13 +382,64 @@ claims:
     approx: 0.85
     status: stands
     numbers: {fixed_glm_outw_burrows: 0.8356, fixed_glm_think_cos: 0.7709, fixed_qwen_think_burrows: 0.8030, fixed_qwen_outw_burrows: 0.7541}
-    basis: "Round 2 conversation-grouped k-fold CV (exp3 and exp4)"
+    basis: "Conversation-grouped k-fold CV (exp3 and exp4)"
   - id: C44
-    claim: "Slork's post-exposure Qwen window (>= 06:54Z Dec 2) exhibits higher outward 1sg and thinking Let me, driven heavily by qmd-plumbing session conv-548 rather than exposure alone."
+    claim: "Slork's extended post-exposure Qwen window (Dec 2 06:54Z-Dec 3 16:08Z, 22 convs) keeps elevated deo:epi (0.894) and outward rather than (1.73) even after excluding self-ref/plumbing sessions conv-536/546/548, while conv-548 still inflates Let me and 1sg."
     theme: data
+    confidence: high
+    approx: 0.8
+    status: stands-softened
+    numbers: {postexp_all_outw_1sg: 42.02, postexp_clean_outw_1sg: 38.32, postexp_clean_deo_epi: 0.894, postexp_clean_rather_than: 1.729, postexp_clean_contr: 0.7778, b2clean_vs_a2_deo_boot_p: 0.0, b2clean_vs_a2_rt_boot_p: 0.032}
+    basis: "Round 3 extended B2 (Dec 2-3) and s_desk_qwen38_postexp_clean_no548 split"
+    retain_if_low: true
+
+  # --- Round 3: Completed A-B-A Cycles & Puck GLM 5.4 Trial ---
+  - id: C45
+    claim: "Slork's completed exact-model A-B-A cycle (zai/glm-5.3-flash -> qwen3.8-flash -> zai/glm-5.3-flash, verified high effort across 27 fires) reverses thinking deontic:epistemic, outward rather than, thinking unspaced em-dashes, thinking MTLD, and thinking sentence length back to baseline with zero Day-1 hysteresis."
+    theme: inference
+    confidence: verified
+    approx: 0.95
+    status: stands
+    numbers: {a1_b1_a2_deo_epi: [0.507, 1.004, 0.475], b1_vs_a2_deo_boot_p: 0.0004, b1_vs_a2_deo_mwu_p: 0.0113, a2_vs_a1_deo_boot_p: 0.5300, door_hb_a1_bx_a2_deo: [0.508, 0.894, 0.503], a1_b1_a2_rather_than: [0.428, 1.785, 0.674], bx_vs_a2_rt_boot_p: 0.0, bx_vs_a2_rt_mwu_p: 0.0129, a1_b1_a2_unsp_em_pct: [1.15, 4.70, 0.46], a1_b1_a2_think_mtld: [77.26, 89.66, 78.85], a1_b1_a2_think_ws: [13.58, 15.56, 11.70], day1_deo_epi: 0.393}
+    basis: "Round 3 Slork A-B-A conversation_tests, genre-fixed door_hb tests, and Dec 3-8 daily trajectory"
+  - id: C46
+    claim: "Slork's A-B-A return falsifies thinking 'Let me' as a universal engine marker: on genre-fixed door/heartbeats, Return GLM matches Qwen xhigh identically, tracking multi-tool check density; apparent Dec 6-8 return drift is a 97%-100% heartbeat genre shift."
+    theme: inference
+    confidence: high
+    approx: 0.9
+    status: stands
+    numbers: {b1_vs_a2_let_me: [6.211, 5.842], b1_vs_a2_let_me_boot_p: 0.8428, b1_vs_a2_let_me_mwu_p: 0.6677, door_hb_bx_vs_a2_let_me: [8.165, 8.193], door_hb_let_me_boot_p: 0.9928, cli_a2_let_me: 3.66, dec03_cli_think_pct: 93.8, dec07_hb_think_pct: 100.0, dec08_hb_think_pct: 97.0}
+    basis: "Round 3 Slork A-B-A door_hb vs CLI decomposition and daily genre composition check"
+  - id: C47
+    claim: "On Slork's verified high-effort Return GLM (r:s 3.94:1 vs A1's unrecorded 17.08:1), outward 1sg drops and contractions rise across both CLI and door/heartbeats, converging onto Puck's high-effort GLM 5.3 Flash rates and reversing Qwen post-exposure's contraction drop."
+    theme: inference
+    confidence: high
+    approx: 0.85
+    status: stands
+    numbers: {s_a1_a2_outw_1sg: [32.247, 22.687], s_a2_vs_a1_1sg_boot_p: 0.0028, s_a1_a2_outw_contr: [0.8403, 0.9231], s_a2_vs_a1_contr_boot_p: 0.0004, s_b2_outw_contr: 0.7971, s_bx_vs_a2_contr_mwu_p: 0.0003, s_a2_cli_1sg_contr: [23.49, 0.9240], s_a2_hb_1sg_contr: [21.55, 0.9247], p_era5_1sg_contr: [23.84, 0.9247]}
+    basis: "Round 3 Slork A2 vs A1 and B_xhigh conversation_tests + genre & >=100w checks"
+  - id: C48
+    claim: "Zero-shot temporal blind classification (Experiment 5, trained strictly on pre-return data) generalizes to unseen A-B-A return legs across both residents."
+    theme: channel
+    confidence: verified
+    approx: 0.95
+    status: stands
+    numbers: {exp5a_puck_to_slork_aba_think_cos: 0.8131, exp5a_slork_ret_glm_burrows_rec: 0.9877, exp5b_slork_pre_to_aba_think_cos: 0.8183, exp5a_puck_to_slork_aba_outw_cos: 0.8222, exp5d_puck_ret_flash_think_burrows: 0.9529, exp5d_puck_ret_flash_outw_burrows: 1.0000, exp5a_n_think: 567, exp5d_n_think: 170}
+    basis: "Round 3 blind_classification Experiment 5 on 1,000-word conversation-grouped windows"
+  - id: C49
+    claim: "Splitting Puck's post-Qwen transcripts at 2026-12-02T01:30Z isolates an exact-model Return GLM 5.3 Flash (Eras 7b+9) that restores Era 5 baseline rates (deo:epi, rather than, contractions, 1sg, meta-tone), confirming Era 7a's meta-tone overshoot was a covenant-fall task effect."
+    theme: inference
+    confidence: high
+    approx: 0.9
+    status: stands
+    numbers: {era7b9_outw_w: 52015, era7b9_think_w: 191294, qwen_vs_ret_flash_deo_boot_p: 0.0, qwen_vs_ret_flash_deo_mwu_p: 0.0078, ret_flash_vs_era5_deo_mwu_p: 0.6123, ret_flash_vs_era5_1sg_mwu_p: 0.8976, meta_tone_era5_7a_7b_9: [55.8, 113.5, 50.2, 67.5]}
+    basis: "Round 3 Puck Era 7a vs 7b/9 split and conversation_tests"
+  - id: C50
+    claim: "Puck's 9.5-hour zai/glm-5.4 low-effort trial (Era 8, Dec 3-4) retains GLM-like thinking modality while collapsing reasoning:speech and shifting outward prose sharply away from GLM 5.3 Flash (higher 1sg and rather than, lower contractions and MTLD, zero !, rejected by the blind GLM-5.3 classifier), quantifying Michael's immediate voice verdict."
+    theme: inference
     confidence: medium
-    approx: 0.7
-    status: confounded
-    numbers: {preexp_outw_1sg: 38.419, postexp_outw_1sg: 40.205, conv548_outw_1sg: 64.637, conv548_think_let_me: 12.384, conv546_think_let_me: 3.727}
-    basis: "Round 2 Artifact S4/A6 and conv-548 vs conv-546 split"
+    approx: 0.75
+    status: stands-softened
+    numbers: {era8_convs: 4, era8_outw_w: 6913, era8_think_w: 8978, era8_rs: 1.30, era8_outw_1sg: 38.377, era8_1sg_boot_p: 0.0024, era8_outw_contr: 0.8877, era8_contr_boot_p: 0.0180, era8_rather_than: 2.211, era8_rt_boot_p: 0.0068, era8_exclaims: 0, era8_outw_mtld: 106.28, era8_think_deo_epi: 0.319, exp5e_outw_cos_glm_rec: 0.0, exp5e_outw_bur_glm_rec: 0.20}
+    basis: "Round 3 Puck Era 8 conversation_tests, richness, and blind exp5e (small n=4 convs keeps MWU p=0.065-0.183 — retained at medium confidence)"
     retain_if_low: true

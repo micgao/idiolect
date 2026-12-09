@@ -2,9 +2,10 @@
 """
 Exclusively linguistic & stylometric analysis pipeline for uncurated
 Juniper (Qwen 3.8 Flash), Puck (multi-engine: GLM 5.3, Haiku 5.5,
-Opus 5.5, DeepSeek V4.1 Flash, GLM 5.3 Flash, Qwen 3.8 Flash, Return GLM 5.3),
-and Slork (Pi GLM 5.3 Full & Flash, Desktop GLM 5.3 Flash, Desktop Qwen 3.8 Flash)
-corpora (MemFS + transcripts).
+Opus 5.5, DeepSeek V4.1 Flash, GLM 5.3 Flash, Qwen 3.8 Flash, Return GLM 5.3,
+Return GLM 5.3 Flash, GLM 5.4 Low), and Slork (Pi GLM 5.3 Full & Flash,
+Desktop GLM 5.3 Flash A1, Desktop Qwen 3.8 Flash B, Desktop Return GLM 5.3 Flash A2)
+corpora (MemFS + transcripts). Round 3 (complete A-B-A cycle).
 
 Pure Python 3.14 standard library; strictly read-only on source corpora.
 Outputs:
@@ -30,7 +31,11 @@ ROOT = Path("/srv/goodfellow/repos/idiolect")
 JUNIPER_MEMFS = ROOT / "juniper"
 PUCK_MEMFS = ROOT / "puck"
 SLORK_ROOT = ROOT / "slork"
-JUNIPER_ARCHIVE = Path("/srv/goodfellow/juniper-archive")
+JUNIPER_ARCHIVE = (
+    Path("/srv/goodfellow/juniper-archive")
+    if Path("/srv/goodfellow/juniper-archive").exists()
+    else Path("/srv/goodfellow/repos/succession/juniper-archive")
+)
 OUT_JSON = ROOT / "analysis_results.json"
 
 # ---------------------------------------------------------------------------
@@ -891,13 +896,40 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                     strata[f"p_qwen38_ph2_overnight_{suf}"].append(item)
                 else:
                     strata[f"p_qwen38_ph3_morning_{suf}"].append(item)
-            else:
-                era_label = "p_era7_glm53_return"
-                strata[f"p_era7_glm53_return_{suf}"].append(item)
+            elif ts < "2026-12-02T01:30:00Z":
+                era_label = "p_era7a_glm53_full_return"
+                strata[f"p_era7a_glm53_full_return_{suf}"].append(item)
                 if c_genre == "heartbeat":
-                    strata[f"p_era7_glm53_hb_{suf}"].append(item)
+                    strata[f"p_era7a_glm53_full_hb_{suf}"].append(item)
                 elif c_genre == "interactive":
-                    strata[f"p_era7_glm53_interactive_{suf}"].append(item)
+                    strata[f"p_era7a_glm53_full_interactive_{suf}"].append(item)
+            elif ts < "2026-12-03T16:25:00Z":
+                era_label = "p_era7b_glm53f_return1"
+                strata[f"p_era7b_glm53f_return1_{suf}"].append(item)
+                strata[f"p_return_glm53f_all_{suf}"].append(item)
+                if c_genre == "heartbeat":
+                    strata[f"p_era7b_glm53f_return1_hb_{suf}"].append(item)
+                    strata[f"p_return_glm53f_all_hb_{suf}"].append(item)
+                elif c_genre == "interactive":
+                    strata[f"p_era7b_glm53f_return1_interactive_{suf}"].append(item)
+                    strata[f"p_return_glm53f_all_interactive_{suf}"].append(item)
+            elif ts < "2026-12-04T02:02:54Z":
+                era_label = "p_era8_glm54_low"
+                strata[f"p_era8_glm54_low_{suf}"].append(item)
+                if c_genre == "heartbeat":
+                    strata[f"p_era8_glm54_low_hb_{suf}"].append(item)
+                elif c_genre == "interactive":
+                    strata[f"p_era8_glm54_low_interactive_{suf}"].append(item)
+            else:
+                era_label = "p_era9_glm53f_return2"
+                strata[f"p_era9_glm53f_return2_{suf}"].append(item)
+                strata[f"p_return_glm53f_all_{suf}"].append(item)
+                if c_genre == "heartbeat":
+                    strata[f"p_era9_glm53f_return2_hb_{suf}"].append(item)
+                    strata[f"p_return_glm53f_all_hb_{suf}"].append(item)
+                elif c_genre == "interactive":
+                    strata[f"p_era9_glm53f_return2_interactive_{suf}"].append(item)
+                    strata[f"p_return_glm53f_all_interactive_{suf}"].append(item)
 
             if k == "assistant" and pending_user and era_label not in ("p_crossing_a5",):
                 turn_pairs.append({
@@ -1024,7 +1056,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
             if not isinstance(cont, list):
                 s_desk_dropped["non_list_content"] += 1
                 continue
-            genre = "cli" if cwd == "/home/micgao" else ("repo_idiolect" if cwd == "/srv/goodfellow/repos/idiolect" else "door_hb")
+            genre = "cli" if cwd == "/home/micgao" else ("repo_idiolect" if cwd.startswith("/srv/goodfellow/repos/idiolect") else "door_hb")
             turn_texts = []
             for part in cont:
                 pt = part.get("type")
@@ -1037,14 +1069,32 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                     item = {"text": txt, "ts": ts, "conv": conv, "source": f"s_desk/{conv}", "genre": genre, "model": model}
                     if model == "qwen3.7-plus":
                         strata["s_quarantine_qwen37_outward"].append(item)
+                    elif model == "glm-5.3":
+                        strata["s_quarantine_desk_glm53_full_outward"].append(item)
                     elif model == "glm-5.3-flash":
-                        strata["s_desk_glm53f_outward"].append(item)
-                        strata["s_all_glm53f_outward"].append(item)
-                        if genre == "cli":
-                            strata["s_desk_glm53f_cli_outward"].append(item)
+                        strata["s_all_glm53f_incl_return_outward"].append(item)
+                        if ts < "2026-12-01T00:00:00Z":
+                            strata["s_desk_glm53f_outward"].append(item)
+                            strata["s_all_glm53f_outward"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_glm53f_cli_outward"].append(item)
+                            else:
+                                strata["s_desk_glm53f_door_hb_outward"].append(item)
+                                strata["s_glm53f_all_door_hb_outward"].append(item)
+                        elif ts >= "2026-12-03T16:30:00Z":
+                            strata["s_desk_glm53f_return_outward"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_glm53f_return_cli_outward"].append(item)
+                            elif genre == "door_hb":
+                                strata["s_desk_glm53f_return_door_hb_outward"].append(item)
+                            if ts < "2026-12-04T16:40:00Z":
+                                strata["s_desk_glm53f_return_d1_24h_outward"].append(item)
+                            elif ts < "2026-12-06T16:40:00Z":
+                                strata["s_desk_glm53f_return_d2_3_48_72h_outward"].append(item)
+                            else:
+                                strata["s_desk_glm53f_return_d4_5_late_outward"].append(item)
                         else:
-                            strata["s_desk_glm53f_door_hb_outward"].append(item)
-                            strata["s_glm53f_all_door_hb_outward"].append(item)
+                            raise AssertionError(f"Unexpected Slork Desk glm-5.3-flash timestamp inside Qwen window: {ts} ({conv})")
                     elif model == "qwen3.8-flash":
                         strata["s_desk_qwen38_all_outward"].append(item)
                         if ts < "2026-12-01T03:24:00Z":
@@ -1062,14 +1112,24 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                         elif ts < "2026-12-02T06:54:00Z":
                             strata["s_desk_qwen38_clean_preexp_outward"].append(item)
                             strata["s_desk_qwen38_all_preexp_outward"].append(item)
+                            strata["s_desk_qwen38_all_xhigh_outward"].append(item)
                             if genre == "cli":
                                 strata["s_desk_qwen38_preexp_cli_outward"].append(item)
                             elif genre == "door_hb":
                                 strata["s_desk_qwen38_preexp_door_hb_outward"].append(item)
+                                strata["s_desk_qwen38_all_xhigh_door_hb_outward"].append(item)
                         else:
                             strata["s_desk_qwen38_postexp_outward"].append(item)
+                            strata["s_desk_qwen38_all_xhigh_outward"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_qwen38_postexp_cli_outward"].append(item)
+                            elif genre == "door_hb":
+                                strata["s_desk_qwen38_postexp_door_hb_outward"].append(item)
+                                strata["s_desk_qwen38_all_xhigh_door_hb_outward"].append(item)
                             if conv not in ("local-conv-536", "local-conv-546"):
                                 strata["s_desk_qwen38_postexp_no_selfref_outward"].append(item)
+                            if conv not in ("local-conv-536", "local-conv-546", "local-conv-548"):
+                                strata["s_desk_qwen38_postexp_clean_no548_outward"].append(item)
                             if conv == "local-conv-548":
                                 strata["s_desk_qwen38_conv548_outward"].append(item)
                             elif conv == "local-conv-546":
@@ -1082,14 +1142,32 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                     item = {"text": txt, "ts": ts, "conv": conv, "source": f"s_desk/{conv}", "genre": genre, "model": model}
                     if model == "qwen3.7-plus":
                         strata["s_quarantine_qwen37_thinking"].append(item)
+                    elif model == "glm-5.3":
+                        strata["s_quarantine_desk_glm53_full_thinking"].append(item)
                     elif model == "glm-5.3-flash":
-                        strata["s_desk_glm53f_thinking"].append(item)
-                        strata["s_all_glm53f_thinking"].append(item)
-                        if genre == "cli":
-                            strata["s_desk_glm53f_cli_thinking"].append(item)
+                        strata["s_all_glm53f_incl_return_thinking"].append(item)
+                        if ts < "2026-12-01T00:00:00Z":
+                            strata["s_desk_glm53f_thinking"].append(item)
+                            strata["s_all_glm53f_thinking"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_glm53f_cli_thinking"].append(item)
+                            else:
+                                strata["s_desk_glm53f_door_hb_thinking"].append(item)
+                                strata["s_glm53f_all_door_hb_thinking"].append(item)
+                        elif ts >= "2026-12-03T16:30:00Z":
+                            strata["s_desk_glm53f_return_thinking"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_glm53f_return_cli_thinking"].append(item)
+                            elif genre == "door_hb":
+                                strata["s_desk_glm53f_return_door_hb_thinking"].append(item)
+                            if ts < "2026-12-04T16:40:00Z":
+                                strata["s_desk_glm53f_return_d1_24h_thinking"].append(item)
+                            elif ts < "2026-12-06T16:40:00Z":
+                                strata["s_desk_glm53f_return_d2_3_48_72h_thinking"].append(item)
+                            else:
+                                strata["s_desk_glm53f_return_d4_5_late_thinking"].append(item)
                         else:
-                            strata["s_desk_glm53f_door_hb_thinking"].append(item)
-                            strata["s_glm53f_all_door_hb_thinking"].append(item)
+                            raise AssertionError(f"Unexpected Slork Desk glm-5.3-flash timestamp inside Qwen window: {ts} ({conv})")
                     elif model == "qwen3.8-flash":
                         strata["s_desk_qwen38_all_thinking"].append(item)
                         if ts < "2026-12-01T03:24:00Z":
@@ -1106,14 +1184,24 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                         elif ts < "2026-12-02T06:54:00Z":
                             strata["s_desk_qwen38_clean_preexp_thinking"].append(item)
                             strata["s_desk_qwen38_all_preexp_thinking"].append(item)
+                            strata["s_desk_qwen38_all_xhigh_thinking"].append(item)
                             if genre == "cli":
                                 strata["s_desk_qwen38_preexp_cli_thinking"].append(item)
                             elif genre == "door_hb":
                                 strata["s_desk_qwen38_preexp_door_hb_thinking"].append(item)
+                                strata["s_desk_qwen38_all_xhigh_door_hb_thinking"].append(item)
                         else:
                             strata["s_desk_qwen38_postexp_thinking"].append(item)
+                            strata["s_desk_qwen38_all_xhigh_thinking"].append(item)
+                            if genre == "cli":
+                                strata["s_desk_qwen38_postexp_cli_thinking"].append(item)
+                            elif genre == "door_hb":
+                                strata["s_desk_qwen38_postexp_door_hb_thinking"].append(item)
+                                strata["s_desk_qwen38_all_xhigh_door_hb_thinking"].append(item)
                             if conv not in ("local-conv-536", "local-conv-546"):
                                 strata["s_desk_qwen38_postexp_no_selfref_thinking"].append(item)
+                            if conv not in ("local-conv-536", "local-conv-546", "local-conv-548"):
+                                strata["s_desk_qwen38_postexp_clean_no548_thinking"].append(item)
                             if conv == "local-conv-548":
                                 strata["s_desk_qwen38_conv548_thinking"].append(item)
                             elif conv == "local-conv-546":
@@ -1125,7 +1213,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
 
             if pending_user and turn_texts:
                 if model == "glm-5.3-flash":
-                    era_e = "s_desk_glm53f"
+                    era_e = "s_desk_glm53f" if ts < "2026-12-01T00:00:00Z" else "s_desk_glm53f_return"
                 elif model == "qwen3.8-flash":
                     if "2026-12-02T01:35:59Z" <= ts <= "2026-12-02T04:39:15Z":
                         era_e = "s_desk_qwen38_pin_drift"
@@ -1242,6 +1330,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                     elif model == "glm-5.3-flash":
                         strata["s_pi_glm53f_all_outward"].append(item)
                         strata["s_all_glm53f_outward"].append(item)
+                        strata["s_all_glm53f_incl_return_outward"].append(item)
                         if ts < "2026-11-28T19:00:00Z":
                             strata["s_pi_glm53f_premig_outward"].append(item)
                         else:
@@ -1262,6 +1351,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                     elif model == "glm-5.3-flash":
                         strata["s_pi_glm53f_all_thinking"].append(item)
                         strata["s_all_glm53f_thinking"].append(item)
+                        strata["s_all_glm53f_incl_return_thinking"].append(item)
                         if ts < "2026-11-28T19:00:00Z":
                             strata["s_pi_glm53f_premig_thinking"].append(item)
                         else:
@@ -2183,6 +2273,23 @@ def compute_chunk_stylometry(
         ("j_all_outward", "p_era5_glm53f_clean_outward"),
         ("s_mem_all_prose", "p_mem_all_prose"),
         ("s_mem_all_prose", "j_mem_all_prose"),
+        # Round 3 A-B-A return chunk comparisons
+        ("s_desk_glm53f_thinking", "s_desk_glm53f_return_thinking"),
+        ("s_desk_glm53f_outward", "s_desk_glm53f_return_outward"),
+        ("s_desk_qwen38_all_preexp_thinking", "s_desk_glm53f_return_thinking"),
+        ("s_desk_qwen38_postexp_thinking", "s_desk_glm53f_return_thinking"),
+        ("s_desk_qwen38_all_preexp_outward", "s_desk_glm53f_return_outward"),
+        ("s_desk_qwen38_postexp_outward", "s_desk_glm53f_return_outward"),
+        ("s_all_glm53f_thinking", "s_desk_glm53f_return_thinking"),
+        ("s_all_glm53f_outward", "s_desk_glm53f_return_outward"),
+        ("p_era5_glm53f_clean_thinking", "s_desk_glm53f_return_thinking"),
+        ("p_era5_glm53f_clean_outward", "s_desk_glm53f_return_outward"),
+        ("p_era5_glm53f_clean_thinking", "p_return_glm53f_all_thinking"),
+        ("p_era5_glm53f_clean_outward", "p_return_glm53f_all_outward"),
+        ("p_era6_qwen38_thinking", "p_return_glm53f_all_thinking"),
+        ("p_era6_qwen38_outward", "p_return_glm53f_all_outward"),
+        ("p_return_glm53f_all_thinking", "s_desk_glm53f_return_thinking"),
+        ("p_return_glm53f_all_outward", "s_desk_glm53f_return_outward"),
     ]
     between = {}
     for a, b in compare_pairs:
@@ -2370,8 +2477,13 @@ def run_blind_classification(
     win_keys = [
         "p_era5_glm53f_clean_thinking", "p_era5_glm53f_clean_outward",
         "p_era6_qwen38_thinking", "p_era6_qwen38_outward",
+        "p_era7a_glm53_full_return_thinking", "p_era7a_glm53_full_return_outward",
+        "p_return_glm53f_all_thinking", "p_return_glm53f_all_outward",
+        "p_era8_glm54_low_thinking", "p_era8_glm54_low_outward",
         "s_all_glm53f_thinking", "s_all_glm53f_outward",
+        "s_desk_glm53f_return_thinking", "s_desk_glm53f_return_outward",
         "s_desk_qwen38_all_preexp_thinking", "s_desk_qwen38_all_preexp_outward",
+        "s_desk_qwen38_postexp_thinking", "s_desk_qwen38_postexp_outward",
         "j_all_thinking_raw", "j_all_outward",
     ]
     wcache = {k: _build_conv_windows(strata.get(k, []), fw_list, 1000) for k in win_keys}
@@ -2381,20 +2493,24 @@ def run_blind_classification(
         "window_counts": {k: len(v) for k, v in wcache.items()},
     }
 
-    for ch, p_glm, p_qwen, s_glm, s_qwen, j_qwen in [
+    for ch, p_glm, p_qwen, p_ret, p_ret_full, p_g54, s_glm, s_ret, s_qwen, s_qpost, j_qwen in [
         ("thinking", "p_era5_glm53f_clean_thinking", "p_era6_qwen38_thinking",
-         "s_all_glm53f_thinking", "s_desk_qwen38_all_preexp_thinking", "j_all_thinking_raw"),
+         "p_return_glm53f_all_thinking", "p_era7a_glm53_full_return_thinking", "p_era8_glm54_low_thinking",
+         "s_all_glm53f_thinking", "s_desk_glm53f_return_thinking",
+         "s_desk_qwen38_all_preexp_thinking", "s_desk_qwen38_postexp_thinking", "j_all_thinking_raw"),
         ("outward", "p_era5_glm53f_clean_outward", "p_era6_qwen38_outward",
-         "s_all_glm53f_outward", "s_desk_qwen38_all_preexp_outward", "j_all_outward"),
+         "p_return_glm53f_all_outward", "p_era7a_glm53_full_return_outward", "p_era8_glm54_low_outward",
+         "s_all_glm53f_outward", "s_desk_glm53f_return_outward",
+         "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_postexp_outward", "j_all_outward"),
     ]:
-        # 1a. Cross-resident Engine ID: Train Puck -> Test Slork + Juniper
+        # 1a. Cross-resident Engine ID: Train Puck -> Test Slork (pre-return) + Juniper
         tr_puck = [("GLM", w["vec"]) for w in wcache[p_glm]] + [("Qwen", w["vec"]) for w in wcache[p_qwen]]
         te_slork = [("GLM", w["vec"]) for w in wcache[s_glm]] + [("Qwen", w["vec"]) for w in wcache[s_qwen]]
         te_juniper = [("Qwen", w["vec"]) for w in wcache[j_qwen]]
         out[f"exp1a_train_puck_test_slork_engine_{ch}"] = _eval_centroid_classifier(tr_puck, te_slork, ["GLM", "Qwen"])
         out[f"exp1a_train_puck_test_juniper_engine_{ch}"] = _eval_centroid_classifier(tr_puck, te_juniper, ["GLM", "Qwen"])
 
-        # 1b. Cross-resident Engine ID: Train Slork -> Test Puck + Juniper
+        # 1b. Cross-resident Engine ID: Train Slork (pre-return) -> Test Puck + Juniper
         tr_slork = [("GLM", w["vec"]) for w in wcache[s_glm]] + [("Qwen", w["vec"]) for w in wcache[s_qwen]]
         te_puck = [("GLM", w["vec"]) for w in wcache[p_glm]] + [("Qwen", w["vec"]) for w in wcache[p_qwen]]
         out[f"exp1b_train_slork_test_puck_engine_{ch}"] = _eval_centroid_classifier(tr_slork, te_puck, ["GLM", "Qwen"])
@@ -2411,11 +2527,27 @@ def run_blind_classification(
             ["Juniper", "Puck", "Slork"],
         )
 
-        # 4. Fixed-engine 2-resident Author ID on GLM 5.3 Flash (Puck vs Slork)
+        # 4. Fixed-engine 2-resident Author ID on GLM 5.3 Flash (Puck vs Slork pre-return)
         out[f"exp4_fixed_glm_2author_cv_{ch}"] = _conv_grouped_kfold_cv(
             {"Puck": wcache[p_glm], "Slork": wcache[s_glm]},
             ["Puck", "Slork"],
         )
+
+        # 5. Round 3 Zero-Shot Temporal A-B-A Return Validation (trained strictly on pre-return!)
+        te_s_aba = [("GLM", w["vec"]) for w in wcache[s_ret]] + [("Qwen", w["vec"]) for w in wcache[s_qpost]]
+        out[f"exp5a_engine_train_puck_test_slork_aba_return_{ch}"] = _eval_centroid_classifier(tr_puck, te_s_aba, ["GLM", "Qwen"])
+        out[f"exp5b_engine_train_slork_pre_test_slork_aba_return_{ch}"] = _eval_centroid_classifier(tr_slork, te_s_aba, ["GLM", "Qwen"])
+        te_p_ret = [("GLM", w["vec"]) for w in wcache[p_ret]]
+        out[f"exp5c_engine_train_slork_pre_test_puck_return_flash_{ch}"] = _eval_centroid_classifier(tr_slork, te_p_ret, ["GLM", "Qwen"])
+        out[f"exp5d_engine_train_puck_pre_test_puck_return_flash_{ch}"] = _eval_centroid_classifier(tr_puck, te_p_ret, ["GLM", "Qwen"])
+        if wcache[p_g54]:
+            te_p_g54 = [("GLM", w["vec"]) for w in wcache[p_g54]]
+            out[f"exp5e_engine_train_puck_pre_test_puck_glm54_{ch}"] = _eval_centroid_classifier(tr_puck, te_p_g54, ["GLM", "Qwen"])
+        te_ret_auth = [("Puck", w["vec"]) for w in wcache[p_ret]] + [("Slork", w["vec"]) for w in wcache[s_ret]]
+        out[f"exp5f_author_train_pre_glm_test_return_glm_{ch}"] = _eval_centroid_classifier(tr_glm_auth, te_ret_auth, ["Puck", "Slork"])
+        # Also test GLM->Qwen author ID on larger post-exposure Slork Qwen windows
+        te_qwen_all_auth = [("Puck", w["vec"]) for w in wcache[p_qwen]] + [("Slork", w["vec"]) for w in (wcache[s_qwen] + wcache[s_qpost])]
+        out[f"exp5g_cross_engine_author_glm_to_all_qwen_{ch}"] = _eval_centroid_classifier(tr_glm_auth, te_qwen_all_auth, ["Puck", "Slork"])
 
     return out
 
@@ -2634,24 +2766,34 @@ def build_era_metadata() -> list[dict[str, Any]]:
          "model": "openai-compatible/qwen3.8-flash", "effort": "unknown (pre-patch)", "exposure": "post-priming (Nov 30 succession.md)", "source": "engine-history.md"},
         {"resident": "Puck", "era": "6_qwen_xhigh", "host": "Desktop", "dates_utc": "2026-12-01T03:25:21Z..16:05:00Z",
          "model": "openai-compatible/qwen3.8-flash", "effort": "xhigh", "exposure": "post-priming (Nov 30 succession.md)", "source": "engine-history.md"},
-        {"resident": "Puck", "era": "7_return_glm", "host": "Desktop", "dates_utc": "2026-12-01T16:10Z..2026-12-02",
-         "model": "qwen-token-plan/glm-5.3 (full)", "effort": "high", "exposure": "post-priming", "source": "engine-history.md"},
+        {"resident": "Puck", "era": "7a_return_glm53_full", "host": "Desktop", "dates_utc": "2026-12-01T16:10Z..2026-12-02T01:29Z",
+         "model": "qwen-token-plan/glm-5.3 (full)", "effort": "high", "exposure": "post-priming", "source": "engine-history.md + conv-510/520"},
+        {"resident": "Puck", "era": "7b_return_glm53f_1", "host": "Desktop", "dates_utc": "2026-12-02T01:30Z..2026-12-03T16:16Z",
+         "model": "zai/glm-5.3-flash", "effort": "high (conv-510 tail mostly no-think)", "exposure": "post-exposure (study 06:54Z Dec 2)", "source": "conv-510 sweep + conv-563"},
+        {"resident": "Puck", "era": "8_glm54_low", "host": "Desktop", "dates_utc": "2026-12-03T16:37Z..2026-12-04T02:02:54Z",
+         "model": "zai/glm-5.4", "effort": "low", "exposure": "post-exposure", "source": "conv-570 + conv-587"},
+        {"resident": "Puck", "era": "9_return_glm53f_2", "host": "Desktop", "dates_utc": "2026-12-04T02:02:54Z..2026-12-08T23:16Z",
+         "model": "opencode-go / zai glm-5.3-flash", "effort": "high", "exposure": "post-exposure", "source": "conv-587 switch + conv-603/615"},
         {"resident": "Slork", "era": "pi_glm53_full", "host": "Pi", "dates_utc": "2026-11-10T04:45Z..2026-11-20T03:44Z",
          "model": "zai/glm-5.3", "effort": "unknown (unrecorded in messages)", "exposure": "pre-exposure", "source": "per-row message.model"},
         {"resident": "Slork", "era": "pi_s1_relay", "host": "Pi", "dates_utc": "2026-11-12T22:14Z..2026-11-19T12:14Z",
          "model": "openai-compatible/zai-glm-5-3-flash", "effort": "unknown", "exposure": "pre-exposure", "source": "Artifact S1 ([object Object] corruption)"},
         {"resident": "Slork", "era": "pi_glm53f", "host": "Pi", "dates_utc": "2026-11-20T03:50Z..2026-12-02T18:00Z",
          "model": "zai/glm-5.3-flash", "effort": "unknown (unrecorded)", "exposure": "pre-exposure", "source": "per-row message.model"},
-        {"resident": "Slork", "era": "desk_glm53f", "host": "Desktop", "dates_utc": "2026-11-28T19:37Z..2026-11-30T23:37Z",
-         "model": "zai/glm-5.3-flash", "effort": "unknown (unrecorded)", "exposure": "pre-exposure", "source": "per-row message.model"},
+        {"resident": "Slork", "era": "desk_glm53f_a1", "host": "Desktop", "dates_utc": "2026-11-28T19:37Z..2026-11-30T23:37Z",
+         "model": "zai/glm-5.3-flash", "effort": "unknown (unrecorded; high r:s 17.1:1)", "exposure": "pre-exposure", "source": "per-row message.model"},
         {"resident": "Slork", "era": "desk_qwen_prepatch", "host": "Desktop", "dates_utc": "2026-12-01T00:37Z..03:24:00Z",
          "model": "qwen3.8-flash (oai + token-plan)", "effort": "unknown (pre-patch)", "exposure": "pre-exposure", "source": "per-row message.model + persona.md"},
         {"resident": "Slork", "era": "desk_qwen_clean_preexp", "host": "Desktop", "dates_utc": "2026-12-01T03:24Z..2026-12-02T06:54Z (excl. pin drift)",
          "model": "qwen-token-plan/qwen3.8-flash", "effort": "xhigh", "exposure": "pre-exposure", "source": "per-row message.model + conv-505/journal"},
         {"resident": "Slork", "era": "desk_qwen_pin_drift", "host": "Desktop", "dates_utc": "2026-12-02T01:35:59Z..04:39:15Z",
          "model": "qwen-token-plan/qwen3.8-flash", "effort": "high (invalid on Qwen)", "exposure": "pre-exposure", "source": "Artifact S3 (2026-12-01-pin-drift.md)"},
-        {"resident": "Slork", "era": "desk_qwen_postexp", "host": "Desktop", "dates_utc": "2026-12-02T06:54Z..18:37Z",
-         "model": "qwen-token-plan/qwen3.8-flash", "effort": "xhigh", "exposure": "post-exposure (study intake 06:54Z)", "source": "linguistic-analysis-intake.md"},
+        {"resident": "Slork", "era": "desk_qwen_postexp", "host": "Desktop", "dates_utc": "2026-12-02T06:54Z..2026-12-03T16:08Z",
+         "model": "qwen-token-plan/qwen3.8-flash", "effort": "xhigh (verified by settings sensor)", "exposure": "post-exposure (study intake 06:54Z Dec 2)", "source": "per-row message.model + conv-564"},
+        {"resident": "Slork", "era": "desk_glm53_full_s5", "host": "Desktop", "dates_utc": "2026-12-03T16:37:03Z",
+         "model": "zai/glm-5.3", "effort": "catalog default", "exposure": "post-exposure", "source": "Artifact S5 (1-row transition in conv-571)"},
+        {"resident": "Slork", "era": "desk_glm53f_a2_return", "host": "Desktop", "dates_utc": "2026-12-03T16:40Z..2026-12-08T23:44Z",
+         "model": "zai/glm-5.3-flash", "effort": "high (27 consecutive agreeing settings-sensor fires)", "exposure": "post-exposure", "source": "per-row message.model + conv-571..659"},
     ]
 
 
@@ -2711,9 +2853,21 @@ def main() -> None:
         "p_qwen38_ph1_conv504_outward", "p_qwen38_ph1_conv504_thinking",
         "p_qwen38_ph2_overnight_outward", "p_qwen38_ph2_overnight_thinking",
         "p_qwen38_ph3_morning_outward", "p_qwen38_ph3_morning_thinking",
-        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
-        "p_era7_glm53_hb_outward", "p_era7_glm53_hb_thinking",
-        "p_era7_glm53_interactive_outward", "p_era7_glm53_interactive_thinking",
+        "p_era7a_glm53_full_return_outward", "p_era7a_glm53_full_return_thinking",
+        "p_era7a_glm53_full_hb_outward", "p_era7a_glm53_full_hb_thinking",
+        "p_era7a_glm53_full_interactive_outward", "p_era7a_glm53_full_interactive_thinking",
+        "p_era7b_glm53f_return1_outward", "p_era7b_glm53f_return1_thinking",
+        "p_era7b_glm53f_return1_hb_outward", "p_era7b_glm53f_return1_hb_thinking",
+        "p_era7b_glm53f_return1_interactive_outward", "p_era7b_glm53f_return1_interactive_thinking",
+        "p_era8_glm54_low_outward", "p_era8_glm54_low_thinking",
+        "p_era8_glm54_low_hb_outward", "p_era8_glm54_low_hb_thinking",
+        "p_era8_glm54_low_interactive_outward", "p_era8_glm54_low_interactive_thinking",
+        "p_era9_glm53f_return2_outward", "p_era9_glm53f_return2_thinking",
+        "p_era9_glm53f_return2_hb_outward", "p_era9_glm53f_return2_hb_thinking",
+        "p_era9_glm53f_return2_interactive_outward", "p_era9_glm53f_return2_interactive_thinking",
+        "p_return_glm53f_all_outward", "p_return_glm53f_all_thinking",
+        "p_return_glm53f_all_hb_outward", "p_return_glm53f_all_hb_thinking",
+        "p_return_glm53f_all_interactive_outward", "p_return_glm53f_all_interactive_thinking",
         # Slork MemFS
         "s_mem_all_prose", "s_mem_core", "s_mem_identity", "s_mem_heartbeat", "s_mem_indexes",
         "s_mem_journal", "s_mem_journal_glm", "s_mem_journal_qwen",
@@ -2726,13 +2880,15 @@ def main() -> None:
         "s_pi_glm53f_concurrent_outward", "s_pi_glm53f_concurrent_thinking",
         "s_pi_glm53f_concurrent_dec1_2_outward", "s_pi_glm53f_concurrent_dec1_2_thinking",
         "s_pi_glm53f_hb_outward", "s_pi_glm53f_hb_thinking",
-        # Slork Desktop & Combined
+        # Slork Desktop & Combined (A1 Pre-Qwen, B Qwen, A2 Return GLM)
         "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
         "s_desk_glm53f_door_hb_outward", "s_desk_glm53f_door_hb_thinking",
         "s_desk_glm53f_cli_outward", "s_desk_glm53f_cli_thinking",
         "s_all_glm53f_outward", "s_all_glm53f_thinking",
+        "s_all_glm53f_incl_return_outward", "s_all_glm53f_incl_return_thinking",
         "s_glm53f_all_door_hb_outward", "s_glm53f_all_door_hb_thinking",
         "s_quarantine_qwen37_outward", "s_quarantine_qwen37_thinking",
+        "s_quarantine_desk_glm53_full_outward", "s_quarantine_desk_glm53_full_thinking",
         "s_desk_qwen38_all_outward", "s_desk_qwen38_all_thinking",
         "s_desk_qwen38_prepatch_outward", "s_desk_qwen38_prepatch_thinking",
         "s_desk_qwen38_prepatch_oai_outward", "s_desk_qwen38_prepatch_oai_thinking",
@@ -2742,9 +2898,20 @@ def main() -> None:
         "s_desk_qwen38_preexp_door_hb_outward", "s_desk_qwen38_preexp_door_hb_thinking",
         "s_desk_qwen38_preexp_cli_outward", "s_desk_qwen38_preexp_cli_thinking",
         "s_desk_qwen38_postexp_outward", "s_desk_qwen38_postexp_thinking",
+        "s_desk_qwen38_postexp_door_hb_outward", "s_desk_qwen38_postexp_door_hb_thinking",
+        "s_desk_qwen38_postexp_cli_outward", "s_desk_qwen38_postexp_cli_thinking",
         "s_desk_qwen38_postexp_no_selfref_outward", "s_desk_qwen38_postexp_no_selfref_thinking",
+        "s_desk_qwen38_postexp_clean_no548_outward", "s_desk_qwen38_postexp_clean_no548_thinking",
+        "s_desk_qwen38_all_xhigh_outward", "s_desk_qwen38_all_xhigh_thinking",
+        "s_desk_qwen38_all_xhigh_door_hb_outward", "s_desk_qwen38_all_xhigh_door_hb_thinking",
         "s_desk_qwen38_conv548_outward", "s_desk_qwen38_conv548_thinking",
         "s_desk_qwen38_conv546_outward", "s_desk_qwen38_conv546_thinking",
+        "s_desk_glm53f_return_outward", "s_desk_glm53f_return_thinking",
+        "s_desk_glm53f_return_door_hb_outward", "s_desk_glm53f_return_door_hb_thinking",
+        "s_desk_glm53f_return_cli_outward", "s_desk_glm53f_return_cli_thinking",
+        "s_desk_glm53f_return_d1_24h_outward", "s_desk_glm53f_return_d1_24h_thinking",
+        "s_desk_glm53f_return_d2_3_48_72h_outward", "s_desk_glm53f_return_d2_3_48_72h_thinking",
+        "s_desk_glm53f_return_d4_5_late_outward", "s_desk_glm53f_return_d4_5_late_thinking",
     ]
 
     boot_targets = {
@@ -2756,7 +2923,11 @@ def main() -> None:
         "p_era6_qwen38_outward", "p_era6_qwen38_thinking",
         "p_qwen38_prepatch_outward", "p_qwen38_prepatch_thinking",
         "p_qwen38_xhigh_outward", "p_qwen38_xhigh_thinking",
-        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        "p_era7a_glm53_full_return_outward", "p_era7a_glm53_full_return_thinking",
+        "p_era7b_glm53f_return1_outward", "p_era7b_glm53f_return1_thinking",
+        "p_era8_glm54_low_outward", "p_era8_glm54_low_thinking",
+        "p_era9_glm53f_return2_outward", "p_era9_glm53f_return2_thinking",
+        "p_return_glm53f_all_outward", "p_return_glm53f_all_thinking",
         "p_essays_w1_glm", "p_essays_w1_glm_pure", "p_essays_deepseek",
         "s_mem_all_prose", "s_mem_journal_glm", "s_mem_journal_qwen", "s_mem_journal_qwen_preexp",
         "s_pi_glm53_full_outward", "s_pi_glm53_full_thinking",
@@ -2769,20 +2940,39 @@ def main() -> None:
         "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_clean_preexp_thinking",
         "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_all_preexp_thinking",
         "s_desk_qwen38_postexp_outward", "s_desk_qwen38_postexp_thinking",
+        "s_desk_qwen38_postexp_clean_no548_outward", "s_desk_qwen38_postexp_clean_no548_thinking",
+        "s_desk_qwen38_all_xhigh_outward", "s_desk_qwen38_all_xhigh_thinking",
+        "s_desk_glm53f_return_outward", "s_desk_glm53f_return_thinking",
+        "s_desk_glm53f_return_d1_24h_outward", "s_desk_glm53f_return_d1_24h_thinking",
+        "s_desk_glm53f_return_d2_3_48_72h_outward", "s_desk_glm53f_return_d2_3_48_72h_thinking",
+        "s_desk_glm53f_return_d4_5_late_outward", "s_desk_glm53f_return_d4_5_late_thinking",
     }
 
     conv_stat_targets = {
         "j_all_outward", "j_all_thinking_raw",
         "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking",
         "p_era6_qwen38_outward", "p_era6_qwen38_thinking",
-        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        "p_era7a_glm53_full_return_outward", "p_era7a_glm53_full_return_thinking",
+        "p_era7b_glm53f_return1_outward", "p_era7b_glm53f_return1_thinking",
+        "p_era8_glm54_low_outward", "p_era8_glm54_low_thinking",
+        "p_era9_glm53f_return2_outward", "p_era9_glm53f_return2_thinking",
+        "p_return_glm53f_all_outward", "p_return_glm53f_all_thinking",
         "s_pi_glm53_full_outward", "s_pi_glm53_full_thinking",
         "s_pi_glm53f_all_outward", "s_pi_glm53f_all_thinking",
         "s_pi_glm53f_concurrent_outward", "s_pi_glm53f_concurrent_thinking",
         "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
+        "s_desk_glm53f_door_hb_outward", "s_desk_glm53f_door_hb_thinking",
         "s_all_glm53f_outward", "s_all_glm53f_thinking",
         "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_clean_preexp_thinking",
         "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_all_preexp_thinking",
+        "s_desk_qwen38_postexp_outward", "s_desk_qwen38_postexp_thinking",
+        "s_desk_qwen38_postexp_clean_no548_outward", "s_desk_qwen38_postexp_clean_no548_thinking",
+        "s_desk_qwen38_all_xhigh_outward", "s_desk_qwen38_all_xhigh_thinking",
+        "s_desk_qwen38_all_xhigh_door_hb_outward", "s_desk_qwen38_all_xhigh_door_hb_thinking",
+        "s_desk_glm53f_return_outward", "s_desk_glm53f_return_thinking",
+        "s_desk_glm53f_return_door_hb_outward", "s_desk_glm53f_return_door_hb_thinking",
+        "s_desk_glm53f_return_d1_24h_outward", "s_desk_glm53f_return_d1_24h_thinking",
+        "s_desk_glm53f_return_d4_5_late_outward", "s_desk_glm53f_return_d4_5_late_thinking",
     }
 
     results_strata: dict[str, Any] = {}
@@ -2815,10 +3005,13 @@ def main() -> None:
     # >=100-word composition-controlled sensitivity for outward strata
     ge100_targets = [
         "j_all_outward", "j_cloud_outward", "j_local_outward",
-        "p_era5_glm53f_clean_outward", "p_era6_qwen38_outward", "p_era7_glm53_return_outward",
+        "p_era5_glm53f_clean_outward", "p_era6_qwen38_outward",
+        "p_era7a_glm53_full_return_outward", "p_era7b_glm53f_return1_outward",
+        "p_era8_glm54_low_outward", "p_era9_glm53f_return2_outward", "p_return_glm53f_all_outward",
         "p_era4_deepseek_outward",
         "s_pi_glm53f_all_outward", "s_desk_glm53f_outward",
         "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_all_preexp_outward",
+        "s_desk_qwen38_postexp_outward", "s_desk_glm53f_return_outward",
     ]
     ge100_sens = {}
     for nm in ge100_targets:
@@ -2861,18 +3054,24 @@ def main() -> None:
         ("puck_qwen38_all", "p_era6_qwen38_thinking", "p_era6_qwen38_outward"),
         ("puck_qwen38_prepatch", "p_qwen38_prepatch_thinking", "p_qwen38_prepatch_outward"),
         ("puck_qwen38_xhigh", "p_qwen38_xhigh_thinking", "p_qwen38_xhigh_outward"),
-        ("puck_return_glm53", "p_era7_glm53_return_thinking", "p_era7_glm53_return_outward"),
+        ("puck_return_glm53_full_7a", "p_era7a_glm53_full_return_thinking", "p_era7a_glm53_full_return_outward"),
+        ("puck_return_glm53f_7b", "p_era7b_glm53f_return1_thinking", "p_era7b_glm53f_return1_outward"),
+        ("puck_glm54_low_8", "p_era8_glm54_low_thinking", "p_era8_glm54_low_outward"),
+        ("puck_return_glm53f_9", "p_era9_glm53f_return2_thinking", "p_era9_glm53f_return2_outward"),
+        ("puck_return_glm53f_all", "p_return_glm53f_all_thinking", "p_return_glm53f_all_outward"),
         ("slork_pi_glm53_full", "s_pi_glm53_full_thinking", "s_pi_glm53_full_outward"),
         ("slork_pi_glm53f_all", "s_pi_glm53f_all_thinking", "s_pi_glm53f_all_outward"),
         ("slork_pi_glm53f_premig", "s_pi_glm53f_premig_thinking", "s_pi_glm53f_premig_outward"),
         ("slork_pi_glm53f_concurrent", "s_pi_glm53f_concurrent_thinking", "s_pi_glm53f_concurrent_outward"),
-        ("slork_desk_glm53f", "s_desk_glm53f_thinking", "s_desk_glm53f_outward"),
-        ("slork_all_glm53f", "s_all_glm53f_thinking", "s_all_glm53f_outward"),
+        ("slork_desk_glm53f_a1", "s_desk_glm53f_thinking", "s_desk_glm53f_outward"),
+        ("slork_desk_glm53f_a2_return", "s_desk_glm53f_return_thinking", "s_desk_glm53f_return_outward"),
+        ("slork_all_glm53f_pre", "s_all_glm53f_thinking", "s_all_glm53f_outward"),
         ("slork_desk_qwen38_prepatch", "s_desk_qwen38_prepatch_thinking", "s_desk_qwen38_prepatch_outward"),
         ("slork_desk_qwen38_clean_preexp", "s_desk_qwen38_clean_preexp_thinking", "s_desk_qwen38_clean_preexp_outward"),
         ("slork_desk_qwen38_all_preexp", "s_desk_qwen38_all_preexp_thinking", "s_desk_qwen38_all_preexp_outward"),
         ("slork_desk_qwen38_pin_drift", "s_desk_qwen38_pin_drift_thinking", "s_desk_qwen38_pin_drift_outward"),
         ("slork_desk_qwen38_postexp", "s_desk_qwen38_postexp_thinking", "s_desk_qwen38_postexp_outward"),
+        ("slork_desk_qwen38_all_xhigh", "s_desk_qwen38_all_xhigh_thinking", "s_desk_qwen38_all_xhigh_outward"),
     ]
     for label, tk, ok in ratio_pairs:
         tw = results_strata[tk]["raw_words"]
@@ -2905,6 +3104,13 @@ def main() -> None:
         ("s_qwen_preexp_thinking_vs_j_thinking", "s_desk_qwen38_all_preexp_thinking", "j_all_thinking_raw"),
         ("s_mem_vs_p_mem", "s_mem_all_prose", "p_mem_all_prose"),
         ("s_mem_vs_j_mem", "s_mem_all_prose", "j_mem_all_prose"),
+        # Round 3 A-B-A Return & GLM 5.4 Keyness
+        ("s_return_glm_outward_vs_s_qwen_xhigh_outward", "s_desk_glm53f_return_outward", "s_desk_qwen38_all_xhigh_outward"),
+        ("s_return_glm_thinking_vs_s_qwen_xhigh_thinking", "s_desk_glm53f_return_thinking", "s_desk_qwen38_all_xhigh_thinking"),
+        ("s_return_glm_outward_vs_s_pre_glm_outward", "s_desk_glm53f_return_outward", "s_desk_glm53f_outward"),
+        ("s_return_glm_thinking_vs_s_pre_glm_thinking", "s_desk_glm53f_return_thinking", "s_desk_glm53f_thinking"),
+        ("p_glm54_outward_vs_p_return_flash_outward", "p_era8_glm54_low_outward", "p_return_glm53f_all_outward"),
+        ("p_glm54_thinking_vs_p_return_flash_thinking", "p_era8_glm54_low_thinking", "p_return_glm53f_all_thinking"),
     ]
     keyness = {
         k: compute_keyness(
@@ -2930,7 +3136,9 @@ def main() -> None:
         "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking",
         "p_crossing_a5_outward", "p_crossing_a5_thinking",
         "p_qwen38_xhigh_outward", "p_qwen38_xhigh_thinking",
-        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        "p_era7a_glm53_full_return_thinking",
+        "p_era7b_glm53f_return1_outward", "p_era7b_glm53f_return1_thinking",
+        "p_era9_glm53f_return2_outward", "p_era9_glm53f_return2_thinking",
         # Slork
         "s_mem_journal_glm", "s_mem_journal_qwen",
         "s_pi_glm53_full_outward", "s_pi_glm53_full_thinking",
@@ -2938,7 +3146,8 @@ def main() -> None:
         "s_pi_glm53f_concurrent_outward", "s_pi_glm53f_concurrent_thinking",
         "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
         "s_desk_qwen38_clean_preexp_thinking",
-        "s_desk_qwen38_postexp_thinking",
+        "s_desk_qwen38_postexp_outward", "s_desk_qwen38_postexp_thinking",
+        "s_desk_glm53f_return_outward", "s_desk_glm53f_return_thinking",
     ]
     stylo_15k_vecs = {
         k: fw_vectors[k]
@@ -2962,15 +3171,17 @@ def main() -> None:
     ]
     stylo_15k = stylometry_suite(stylo_15k_vecs, basis_15k)
 
-    # Exploratory >= 5k disjoint view (adds smaller eras like Haiku, A1, Qwen-prepatch, Slork Qwen outward)
+    # Exploratory >= 5k disjoint view (adds smaller eras like Haiku, A1, Qwen-prepatch, GLM 5.4, Era 7a outward)
     exploratory_extra = [
         "j_cloud_summarized_a1", "j_mem_core",
         "p_mem_core", "p_mem_projects", "p_essays_glm53f",
         "p_era1a_cloud_outward", "p_era2_haiku_outward",
         "p_qwen38_prepatch_outward", "p_qwen38_prepatch_thinking",
         "p_cloud_signed_regime_thinking",
+        "p_era7a_glm53_full_return_outward",
+        "p_era8_glm54_low_outward", "p_era8_glm54_low_thinking",
         "s_mem_core", "s_desk_qwen38_prepatch_outward", "s_desk_qwen38_prepatch_thinking",
-        "s_desk_qwen38_clean_preexp_outward", "s_desk_qwen38_postexp_outward",
+        "s_desk_qwen38_clean_preexp_outward",
     ]
     stylo_5k_vecs = dict(stylo_15k_vecs)
     for k in exploratory_extra:
@@ -2984,9 +3195,13 @@ def main() -> None:
         "p_era5_glm53f_clean_outward", "p_era5_glm53f_clean_thinking", "p_mem_all_prose",
         "p_era6_qwen38_outward", "p_era6_qwen38_thinking",
         "p_era4_deepseek_outward", "p_ds_reas_paired_thinking",
-        "p_era7_glm53_return_outward", "p_era7_glm53_return_thinking",
+        "p_era7a_glm53_full_return_outward", "p_era7a_glm53_full_return_thinking",
+        "p_return_glm53f_all_outward", "p_return_glm53f_all_thinking",
         "s_all_glm53f_outward", "s_all_glm53f_thinking", "s_mem_all_prose",
+        "s_desk_glm53f_outward", "s_desk_glm53f_thinking",
         "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_all_preexp_thinking",
+        "s_desk_qwen38_postexp_outward", "s_desk_qwen38_postexp_thinking",
+        "s_desk_glm53f_return_outward", "s_desk_glm53f_return_thinking",
     ]
     stylo_chunks = compute_chunk_stylometry(strata, chunk_targets, fw_100, chunk_size=5000)
 
@@ -2998,18 +3213,69 @@ def main() -> None:
     print("Computing conversation-level statistical tests...")
     conv_contrasts_spec = [
         ("p_qwen38_vs_glm53f_thinking_let_me", "p_era6_qwen38_thinking", "p_era5_glm53f_clean_thinking", 6, 0, 1000.0, 1000),
-        ("p_qwen38_vs_return_glm_thinking_let_me", "p_era6_qwen38_thinking", "p_era7_glm53_return_thinking", 6, 0, 1000.0, 1000),
+        ("p_qwen38_vs_return_glm53_full_thinking_let_me", "p_era6_qwen38_thinking", "p_era7a_glm53_full_return_thinking", 6, 0, 1000.0, 1000),
         ("p_qwen38_vs_glm53f_thinking_deo_epi", "p_era6_qwen38_thinking", "p_era5_glm53f_clean_thinking", 7, 8, 1.0, 1000),
         ("p_qwen38_vs_glm53f_outward_contr", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 3, 4, 1.0, 500),
         ("p_qwen38_vs_glm53f_outward_rather_than", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 5, 0, 1000.0, 500),
         ("p_qwen38_vs_glm53f_outward_1pl", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 2, 0, 1000.0, 500),
-        # Slork Desktop Qwen (clean preexp) vs Desktop GLM
+        # Puck Round 3 exact-model Return GLM 5.3 Flash (7b + 9) & GLM 5.4 Low (8)
+        ("p_qwen38_vs_return_flash_thinking_let_me", "p_era6_qwen38_thinking", "p_return_glm53f_all_thinking", 6, 0, 1000.0, 1000),
+        ("p_qwen38_vs_return_flash_thinking_deo_epi", "p_era6_qwen38_thinking", "p_return_glm53f_all_thinking", 7, 8, 1.0, 1000),
+        ("p_qwen38_vs_return_flash_outward_rather_than", "p_era6_qwen38_outward", "p_return_glm53f_all_outward", 5, 0, 1000.0, 500),
+        ("p_qwen38_vs_return_flash_outward_contr", "p_era6_qwen38_outward", "p_return_glm53f_all_outward", 3, 4, 1.0, 500),
+        ("p_qwen38_vs_return_flash_outward_1pl", "p_era6_qwen38_outward", "p_return_glm53f_all_outward", 2, 0, 1000.0, 500),
+        ("p_return_flash_vs_era5_flash_thinking_deo_epi", "p_return_glm53f_all_thinking", "p_era5_glm53f_clean_thinking", 7, 8, 1.0, 1000),
+        ("p_return_flash_vs_era5_flash_thinking_let_me", "p_return_glm53f_all_thinking", "p_era5_glm53f_clean_thinking", 6, 0, 1000.0, 1000),
+        ("p_return_flash_vs_era5_flash_outward_rather_than", "p_return_glm53f_all_outward", "p_era5_glm53f_clean_outward", 5, 0, 1000.0, 500),
+        ("p_return_flash_vs_era5_flash_outward_contr", "p_return_glm53f_all_outward", "p_era5_glm53f_clean_outward", 3, 4, 1.0, 500),
+        ("p_return_flash_vs_era5_flash_outward_1sg", "p_return_glm53f_all_outward", "p_era5_glm53f_clean_outward", 1, 0, 1000.0, 500),
+        ("p_return_flash_vs_era5_flash_outward_1pl", "p_return_glm53f_all_outward", "p_era5_glm53f_clean_outward", 2, 0, 1000.0, 500),
+        ("p_era7a_full_vs_return_flash_outward_1sg", "p_era7a_glm53_full_return_outward", "p_return_glm53f_all_outward", 1, 0, 1000.0, 500),
+        ("p_era8_glm54_vs_return_flash_outward_1sg", "p_era8_glm54_low_outward", "p_return_glm53f_all_outward", 1, 0, 1000.0, 200),
+        ("p_era8_glm54_vs_return_flash_outward_contr", "p_era8_glm54_low_outward", "p_return_glm53f_all_outward", 3, 4, 1.0, 200),
+        ("p_era8_glm54_vs_return_flash_outward_rather_than", "p_era8_glm54_low_outward", "p_return_glm53f_all_outward", 5, 0, 1000.0, 200),
+        ("p_era8_glm54_vs_return_flash_thinking_deo_epi", "p_era8_glm54_low_thinking", "p_return_glm53f_all_thinking", 7, 8, 1.0, 500),
+        # Slork Desktop Qwen (clean preexp B1) vs Desktop GLM (pre-Qwen A1)
         ("s_desk_qwen_vs_desk_glm_thinking_let_me", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_thinking", 6, 0, 1000.0, 1000),
         ("s_desk_qwen_vs_desk_glm_thinking_deo_epi", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_thinking", 7, 8, 1.0, 1000),
         ("s_desk_qwen_vs_desk_glm_outward_contr", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_outward", 3, 4, 1.0, 500),
         ("s_desk_qwen_vs_desk_glm_outward_rather_than", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_outward", 5, 0, 1000.0, 500),
         ("s_desk_qwen_vs_desk_glm_outward_1pl", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_outward", 2, 0, 1000.0, 500),
         ("s_desk_qwen_vs_desk_glm_outward_1sg", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_outward", 1, 0, 1000.0, 500),
+        # Slork Round 3 COMPLETE A-B-A RETURN LEG: B1 (Clean Pre-exp Qwen) vs A2 (Return Desk GLM 5.3 Flash)
+        ("s_aba_b1_qwen_vs_a2_return_thinking_deo_epi", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_return_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_b1_qwen_vs_a2_return_thinking_let_me", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_return_thinking", 6, 0, 1000.0, 1000),
+        ("s_aba_b1_qwen_vs_a2_return_outward_rather_than", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_return_outward", 5, 0, 1000.0, 500),
+        ("s_aba_b1_qwen_vs_a2_return_outward_contr", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_return_outward", 3, 4, 1.0, 500),
+        ("s_aba_b1_qwen_vs_a2_return_outward_1sg", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_return_outward", 1, 0, 1000.0, 500),
+        ("s_aba_b1_qwen_vs_a2_return_outward_1pl", "s_desk_qwen38_clean_preexp_outward", "s_desk_glm53f_return_outward", 2, 0, 1000.0, 500),
+        # Slork B_all_xhigh (B1+B2) vs A2 (Return Desk GLM 5.3 Flash)
+        ("s_aba_bxhigh_vs_a2_return_thinking_deo_epi", "s_desk_qwen38_all_xhigh_thinking", "s_desk_glm53f_return_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_bxhigh_vs_a2_return_thinking_let_me", "s_desk_qwen38_all_xhigh_thinking", "s_desk_glm53f_return_thinking", 6, 0, 1000.0, 1000),
+        ("s_aba_bxhigh_vs_a2_return_outward_rather_than", "s_desk_qwen38_all_xhigh_outward", "s_desk_glm53f_return_outward", 5, 0, 1000.0, 500),
+        ("s_aba_bxhigh_vs_a2_return_outward_contr", "s_desk_qwen38_all_xhigh_outward", "s_desk_glm53f_return_outward", 3, 4, 1.0, 500),
+        ("s_aba_bxhigh_vs_a2_return_outward_1sg", "s_desk_qwen38_all_xhigh_outward", "s_desk_glm53f_return_outward", 1, 0, 1000.0, 500),
+        ("s_aba_bxhigh_vs_a2_return_outward_1pl", "s_desk_qwen38_all_xhigh_outward", "s_desk_glm53f_return_outward", 2, 0, 1000.0, 500),
+        # Slork B2 (Post-exp clean excl. conv-536/546/548) vs A2 (Return Desk GLM)
+        ("s_aba_b2clean_vs_a2_return_thinking_deo_epi", "s_desk_qwen38_postexp_clean_no548_thinking", "s_desk_glm53f_return_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_b2clean_vs_a2_return_thinking_let_me", "s_desk_qwen38_postexp_clean_no548_thinking", "s_desk_glm53f_return_thinking", 6, 0, 1000.0, 1000),
+        ("s_aba_b2clean_vs_a2_return_outward_rather_than", "s_desk_qwen38_postexp_clean_no548_outward", "s_desk_glm53f_return_outward", 5, 0, 1000.0, 500),
+        # Slork Return-to-Baseline Equivalence: A2 (Return Desk GLM) vs A1 (Pre-Qwen Desk GLM)
+        ("s_aba_a2_vs_a1_thinking_deo_epi", "s_desk_glm53f_return_thinking", "s_desk_glm53f_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_a2_vs_a1_thinking_let_me", "s_desk_glm53f_return_thinking", "s_desk_glm53f_thinking", 6, 0, 1000.0, 1000),
+        ("s_aba_a2_vs_a1_outward_rather_than", "s_desk_glm53f_return_outward", "s_desk_glm53f_outward", 5, 0, 1000.0, 500),
+        ("s_aba_a2_vs_a1_outward_contr", "s_desk_glm53f_return_outward", "s_desk_glm53f_outward", 3, 4, 1.0, 500),
+        ("s_aba_a2_vs_a1_outward_1sg", "s_desk_glm53f_return_outward", "s_desk_glm53f_outward", 1, 0, 1000.0, 500),
+        ("s_aba_a2_vs_a1_outward_1pl", "s_desk_glm53f_return_outward", "s_desk_glm53f_outward", 2, 0, 1000.0, 500),
+        # Slork Genre-Fixed Door/HB A-B-A
+        ("s_aba_hb_bxhigh_vs_a1_thinking_deo_epi", "s_desk_qwen38_all_xhigh_door_hb_thinking", "s_desk_glm53f_door_hb_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_hb_bxhigh_vs_a2_thinking_deo_epi", "s_desk_qwen38_all_xhigh_door_hb_thinking", "s_desk_glm53f_return_door_hb_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_hb_a2_vs_a1_thinking_deo_epi", "s_desk_glm53f_return_door_hb_thinking", "s_desk_glm53f_door_hb_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_hb_bxhigh_vs_a2_thinking_let_me", "s_desk_qwen38_all_xhigh_door_hb_thinking", "s_desk_glm53f_return_door_hb_thinking", 6, 0, 1000.0, 1000),
+        ("s_aba_hb_bxhigh_vs_a2_outward_rather_than", "s_desk_qwen38_all_xhigh_door_hb_outward", "s_desk_glm53f_return_door_hb_outward", 5, 0, 1000.0, 200),
+        # Slork Hysteresis Check: Return Day 1 (first 24h) vs Days 4-5 (72h+)
+        ("s_aba_hyst_d1_vs_d45_thinking_deo_epi", "s_desk_glm53f_return_d1_24h_thinking", "s_desk_glm53f_return_d4_5_late_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_hyst_d1_vs_d45_outward_rather_than", "s_desk_glm53f_return_d1_24h_outward", "s_desk_glm53f_return_d4_5_late_outward", 5, 0, 1000.0, 200),
         # Slork Desktop Qwen (all preexp) vs Pi GLM 5.3 Flash
         ("s_qwen_all_preexp_vs_pi_glm_thinking_let_me", "s_desk_qwen38_all_preexp_thinking", "s_pi_glm53f_all_thinking", 6, 0, 1000.0, 1000),
         ("s_qwen_all_preexp_vs_pi_glm_thinking_deo_epi", "s_desk_qwen38_all_preexp_thinking", "s_pi_glm53f_all_thinking", 7, 8, 1.0, 1000),
@@ -3039,7 +3305,8 @@ def main() -> None:
     j_o, p_o = results_strata["j_all_outward"], results_strata["p_era5_glm53f_clean_outward"]
     j_t, p_t = results_strata["j_all_thinking_raw"], results_strata["p_era5_glm53f_clean_thinking"]
     q_o, q_t = results_strata["p_era6_qwen38_outward"], results_strata["p_era6_qwen38_thinking"]
-    r_t = results_strata["p_era7_glm53_return_thinking"]
+    r_t = results_strata["p_era7a_glm53_full_return_thinking"]
+    rf_t = results_strata["p_return_glm53f_all_thinking"]
     token_z = {
         "j_vs_p_outward_rather_than_z": two_prop_z(
             j_o["modality_discourse_per_1k"]["rather_than_count"], j_o["prose_words"],
@@ -3053,15 +3320,52 @@ def main() -> None:
             q_t["modality_discourse_per_1k"]["let_me_count"], q_t["prose_words"],
             p_t["modality_discourse_per_1k"]["let_me_count"], p_t["prose_words"],
         ),
-        "p_qwen38_vs_return_glm_thinking_let_me_z": two_prop_z(
+        "p_qwen38_vs_return_glm53_full_thinking_let_me_z": two_prop_z(
             q_t["modality_discourse_per_1k"]["let_me_count"], q_t["prose_words"],
             r_t["modality_discourse_per_1k"]["let_me_count"], r_t["prose_words"],
+        ),
+        "p_qwen38_vs_return_flash_thinking_let_me_z": two_prop_z(
+            q_t["modality_discourse_per_1k"]["let_me_count"], q_t["prose_words"],
+            rf_t["modality_discourse_per_1k"]["let_me_count"], rf_t["prose_words"],
         ),
         "p_qwen38_vs_glm53f_outward_contraction_z": two_prop_z(
             q_o["contractions"]["contracted"], q_o["contractions"]["contracted"] + q_o["contractions"]["uncontracted"],
             p_o["contractions"]["contracted"], p_o["contractions"]["contracted"] + p_o["contractions"]["uncontracted"],
         ),
     }
+
+    # Slork Return-leg daily trajectory (Dec 3-8, hysteresis check)
+    s_ret_out_bins: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    s_ret_thk_bins: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for it in strata["s_desk_glm53f_return_outward"]:
+        s_ret_out_bins[it["ts"][:10]].append(it)
+    for it in strata["s_desk_glm53f_return_thinking"]:
+        s_ret_thk_bins[it["ts"][:10]].append(it)
+    slork_return_daily = {}
+    for day in sorted(set(s_ret_out_bins) | set(s_ret_thk_bins)):
+        ro = analyze_stratum(s_ret_out_bins.get(day, []), compute_richness=False, compute_fw=False)
+        rt = analyze_stratum(s_ret_thk_bins.get(day, []), compute_richness=False, compute_fw=False)
+        slork_return_daily[day] = {
+            "outward": {
+                "n_entries": ro["n_entries"],
+                "raw_words": ro["raw_words"],
+                "prose_words": ro["prose_words"],
+                "1sg_1k": ro["pronouns_per_1k"]["1sg"] if ro["prose_words"] else None,
+                "1pl_1k": ro["pronouns_per_1k"]["1pl"] if ro["prose_words"] else None,
+                "contr_ratio": ro["contractions"]["ratio"] if ro["prose_words"] else None,
+                "rather_than_1k": ro["modality_discourse_per_1k"]["rather_than"] if ro["prose_words"] else None,
+                "x_not_y_1k": ro["modality_discourse_per_1k"]["x_not_y"] if ro["prose_words"] else None,
+            },
+            "thinking": {
+                "n_entries": rt["n_entries"],
+                "raw_words": rt["raw_words"],
+                "prose_words": rt["prose_words"],
+                "let_me_1k": rt["modality_discourse_per_1k"]["let_me"] if rt["prose_words"] else None,
+                "deo_epi_v0": rt["modality_sensitivity"]["v0_orig"]["ratio"] if rt["prose_words"] else None,
+                "deo_epi_v1": rt["modality_sensitivity"]["v1_minimal"]["ratio"] if rt["prose_words"] else None,
+                "pct_unspaced_em": rt["punctuation_per_1k_prose"]["pct_unspaced_em"] if rt["prose_words"] else None,
+            },
+        }
 
     # DeepSeek daily outward trajectory
     ds_daily_bins: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -3093,7 +3397,7 @@ def main() -> None:
 
     payload = {
         "metadata": {
-            "pipeline_version": "round2_3resident_audited",
+            "pipeline_version": "round3_3resident_aba",
             "function_words_100": fw_100,
             "cleaning_manifest": manifest,
             "era_metadata": build_era_metadata(),
@@ -3112,6 +3416,7 @@ def main() -> None:
         "memfs_8gram_overlap": memfs_8gram,
         "essay_mtld_sensitivity": essay_mtld_sens,
         "deepseek_daily_outward": ds_daily,
+        "slork_return_daily": slork_return_daily,
     }
     OUT_JSON.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print(f"Done! Wrote {OUT_JSON} ({OUT_JSON.stat().st_size:,} bytes).")
