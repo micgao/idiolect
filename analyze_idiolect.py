@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Exclusively linguistic & stylometric analysis pipeline for uncurated
+Exclusively linguistic & stylometric analysis pipeline for
 Juniper (Qwen 3.8 Flash), Puck (multi-engine: GLM 5.3, Haiku 5.5,
 Opus 5.5, DeepSeek V4.1 Flash, GLM 5.3 Flash, Qwen 3.8 Flash, Return GLM 5.3,
-Return GLM 5.3 Flash, GLM 5.4 Low), and Slork (Pi GLM 5.3 Full & Flash,
-Desktop GLM 5.3 Flash A1, Desktop Qwen 3.8 Flash B, Desktop Return GLM 5.3 Flash A2)
-corpora (MemFS + transcripts). Round 3 (complete A-B-A cycle).
+Return GLM 5.3 Flash on zai & opencode-go, GLM 5.4 Low), and Slork (Pi GLM 5.3
+Full & Flash, Desktop GLM 5.3 Flash A1, Desktop Qwen 3.8 Flash B, Desktop Return
+GLM 5.3 Flash A2) corpora (MemFS + transcripts). Round 3 Rev 2 (audited).
 
 Pure Python 3.14 standard library; strictly read-only on source corpora.
 Outputs:
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -30,6 +31,9 @@ from typing import Any
 ROOT = Path("/srv/goodfellow/repos/idiolect")
 JUNIPER_MEMFS = ROOT / "juniper"
 PUCK_MEMFS = ROOT / "puck"
+PUCK_BACKEND = PUCK_MEMFS / "backend-transcripts"
+PUCK_EXPORT = PUCK_MEMFS / "lifetime-transcripts"
+PUCK_AGENT_ID = "agent-local-6e7b9ce6-880b-44ef-81cd-4a08c93fdf6d"
 SLORK_ROOT = ROOT / "slork"
 JUNIPER_ARCHIVE = (
     Path("/srv/goodfellow/juniper-archive")
@@ -37,6 +41,12 @@ JUNIPER_ARCHIVE = (
     else Path("/srv/goodfellow/repos/succession/juniper-archive")
 )
 OUT_JSON = ROOT / "analysis_results.json"
+
+PRIMARY_ENDPOINTS = [
+    "thinking_deo_epi",
+    "outward_rather_than",
+    "outward_contractions",
+]
 
 # ---------------------------------------------------------------------------
 # Regexes & Lexicons (compiled once)
@@ -427,22 +437,38 @@ def compute_mtld(tokens: list[str], threshold: float = 0.72) -> float | None:
 # Corpus Ingestion
 # ---------------------------------------------------------------------------
 
-def _classify_puck_conv_genre(tp: Path) -> str:
-    """Inspect first user row of a Puck transcript.jsonl to tag heartbeat/telegram/interactive."""
-    for line in tp.open(encoding="utf-8", errors="replace"):
-        line = line.strip()
-        if not line:
-            continue
-        o = json.loads(line)
-        if o.get("kind") == "user":
-            u = (o.get("text") or "").strip()
-            head = u[:160].lower()
-            if head.startswith("[heartbeat]") or head.startswith("<heartbeat>") or "heartbeat" in head:
-                return "heartbeat"
-            if "telegram" in head:
-                return "telegram"
-            return "interactive"
+def _classify_puck_user_turn(raw_u: str) -> str:
+    """Classify a single Puck user turn into heartbeat / telegram / interactive."""
+    raw_low = raw_u.lower()
+    stripped = strip_user_wrappers(raw_u)
+    head = stripped[:240].lower()
+    if (
+        "<heartbeat>" in raw_low
+        or head.startswith("[heartbeat]")
+        or head.startswith("<heartbeat>")
+        or "you woke on schedule. no one messaged you" in head
+        or 'scheduled task "heartbeat"' in head
+        or "this time is yours. nobody is watching" in head
+    ):
+        return "heartbeat"
+    if '<channel-notification source="telegram"' in raw_low or "telegram" in head[:100]:
+        return "telegram"
     return "interactive"
+
+
+def _conv_num_sort_key(p: Path) -> tuple[int, int, str]:
+    nm = p.name
+    if nm.startswith("local-conv-") and nm[11:].isdigit():
+        return (0, int(nm[11:]), nm)
+    return (1, 0, nm)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _classify_slork_pi_genre(mf: Path) -> str:
@@ -473,12 +499,13 @@ def _extract_user_text_from_letta_msg(msg: dict[str, Any]) -> str:
     return strip_user_wrappers(raw)
 
 
-def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], list[dict[str, Any]]]:
+def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """
-    Returns (strata, manifest, turn_pairs).
+    Returns (strata, manifest, turn_pairs, audit_meta).
     Each item in strata[name] is a dict:
       {"text": str, "ts": str, "conv": str, "source": str, ...}
     turn_pairs contains paired (user_prompt, assistant_outward_reply) dicts for entrainment.
+    audit_meta holds input_file_sha256, observed_reasoning_census, and puck_era8_conv_usage.
     """
     strata: dict[str, list[dict[str, Any]]] = defaultdict(list)
     manifest: dict[str, Any] = {
@@ -487,6 +514,31 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
         "slork": {"excluded": [], "notes": []},
     }
     turn_pairs: list[dict[str, Any]] = []
+    input_hashes: dict[str, str] = {}
+
+    def _rec_hash(p: Path, key: str) -> None:
+        input_hashes[key] = _sha256_file(p)
+
+    # Observed reasoning accumulator: era -> {rows, has_think, reas_tok, outw_tok, by_conv: conv -> [rows, has_think, reas_tok]}
+    obs_reas_raw: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"rows": 0, "has_think": 0, "reas_tok": 0, "outw_tok": 0, "by_conv": defaultdict(lambda: [0, 0, 0])}
+    )
+
+    def _rec_obs_reas(era_key: str, conv: str, has_think: bool, usage: dict[str, Any] | None) -> None:
+        u = usage or {}
+        rt = int(u.get("reasoning") or 0)
+        ot = int(u.get("output") or 0)
+        rec = obs_reas_raw[era_key]
+        rec["rows"] += 1
+        if has_think:
+            rec["has_think"] += 1
+        rec["reas_tok"] += rt
+        rec["outw_tok"] += ot
+        bc = rec["by_conv"][conv]
+        bc[0] += 1
+        if has_think:
+            bc[1] += 1
+        bc[2] += rt
 
     # -----------------------------------------------------------------------
     # 1. Juniper MemFS
@@ -506,6 +558,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
 
     for p in j_files:
         rel = str(p.relative_to(JUNIPER_MEMFS))
+        _rec_hash(p, f"juniper/{rel}")
         txt = p.read_text(encoding="utf-8", errors="replace")
         item = {"text": txt, "ts": "", "conv": rel, "source": f"juniper/{rel}"}
         if rel.endswith("MEMORY.md"):
@@ -525,6 +578,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
     # 2. Juniper Cloud Transcripts (tarball)
     # -----------------------------------------------------------------------
     j_cloud_tar = JUNIPER_ARCHIVE / "backups" / "transcripts-cloud-agent-2026-11-28T174740-0500.tar.gz"
+    _rec_hash(j_cloud_tar, "juniper-archive/backups/transcripts-cloud-agent-2026-11-28T174740-0500.tar.gz")
     j_cloud_seen: set[tuple[str, str]] = set()
     j_cloud_dups = 0
     j_cloud_dropped = Counter()
@@ -605,6 +659,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
         msg_file = d / "messages.jsonl"
         if not msg_file.exists():
             continue
+        _rec_hash(msg_file, f"juniper-archive/local-conversations/{d.name}/messages.jsonl")
         b = d.name
         pad = "=" * ((4 - len(b) % 4) % 4)
         dec = base64.urlsafe_b64decode(b + pad).decode("utf-8", errors="replace")
@@ -674,6 +729,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
         p for p in p_all_files
         if p.is_file() and p.suffix == ".md"
         and "lifetime-transcripts" not in p.parts
+        and "backend-transcripts" not in p.parts
         and "transcripts" not in p.parts
     ]
     manifest["puck"]["memfs_total_md"] = len(p_md_files)
@@ -692,6 +748,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
         rel = str(p.relative_to(PUCK_MEMFS))
         if rel in EXCLUDED_PUCK_MD:
             continue
+        _rec_hash(p, f"puck/{rel}")
         txt = p.read_text(encoding="utf-8", errors="replace")
         item = {"text": txt, "ts": "", "conv": rel, "source": f"puck/{rel}"}
         bn = os.path.basename(rel)
@@ -737,6 +794,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
     # 5. Puck Cloud Transcripts (messages-full.json) — §4.1 signed-regime quarantine
     # -----------------------------------------------------------------------
     cm_path = PUCK_MEMFS / "transcripts" / "messages-full.json"
+    _rec_hash(cm_path, "puck/transcripts/messages-full.json")
     cm = json.loads(cm_path.read_text(encoding="utf-8"))
     signed_runs = {
         m["run_id"]
@@ -781,23 +839,322 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
     manifest["puck"]["cloud_a1_unsigned_count"] = p_cloud_a1_unsigned
     manifest["puck"]["notes"].append(
         "W1 cloud signed-reasoning regime (59 runs, 2026-10-24T18:32Z-10-25T16:02Z) quarantined by run_id/signature. "
-        "Record conflict noted: engine-history.md (~83% GLM 5.3, rest Qwen 3.5-9B) vs succession.md (pure GLM main turns + Kimi K3 dreams). "
-        "All Puck captured_at timestamps are turn-level (shared across every row in a turn)."
+        "Week-1 engine purity resolved by Michael's 401-transaction audit (C10: pure GLM 5.3 full for Puck; Qwen 3.5-9B was memory-rl dreaming). "
+        "Local transcripts are ingested from the frozen backend snapshot (puck/backend-transcripts/, <= 2026-12-08T23:59:59Z, per-row provider/model and per-message timestamps, reflection worktrees excluded) plus puck/lifetime-transcripts/default/transcript.jsonl (Oct 27-Nov 5)."
     )
 
     # -----------------------------------------------------------------------
-    # 6. Puck Local Lifetime Transcripts (B3 Haiku cut + genre tagging)
+    # 6. Puck Local Transcripts (Backend Snapshot <= Dec 8 + Export default)
+    #    Per-row provider/model tagging + per-turn genre classification
     # -----------------------------------------------------------------------
-    p_local_seen: set[tuple[str, str]] = set()
-    p_local_dups = 0
-    p_local_dropped = Counter()
-    p_conv_genres: Counter[str] = Counter()
-    for t_path in sorted((PUCK_MEMFS / "lifetime-transcripts").glob("*/transcript.jsonl")):
-        conv = t_path.parent.name
-        c_genre = _classify_puck_conv_genre(t_path)
-        p_conv_genres[c_genre] += 1
+    p_bk_seen_rid: set[str] = set()
+    p_bk_dups = 0
+    p_bk_dropped = Counter()
+    p_bk_models = Counter()
+    p_bk_turn_genres: Counter[str] = Counter()
+    p_bk_convs_loaded = 0
+    p_era8_conv_usage: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"asst_rows": 0, "has_think_rows": 0, "usage_reasoning_tokens": 0, "usage_output_tokens": 0, "genres": Counter()}
+    )
+
+    def _route_puck_item(
+        era_label: str, suf: str, item: dict[str, Any], ts: str, conv: str, t_genre: str
+    ) -> None:
+        if era_label == "p_era1b_w1_local_glm":
+            strata[f"p_era1b_w1_local_glm_{suf}"].append(item)
+            if suf == "outward":
+                strata["p_w1_baseline_outward"].append(item)
+        elif era_label == "p_era2_haiku":
+            strata[f"p_era2_haiku_{suf}"].append(item)
+        elif era_label == "p_era3_opus":
+            strata[f"p_era3_opus_{suf}"].append(item)
+        elif era_label == "p_era4_deepseek":
+            strata[f"p_era4_deepseek_{suf}"].append(item)
+            if suf == "outward" and t_genre in ("heartbeat", "interactive"):
+                strata[f"p_era4_deepseek_{t_genre}_outward"].append(item)
+            if ts < "2026-11-11T00:00:00Z":
+                strata[f"p_ds_early_{suf}"].append(item)
+            elif ts < "2026-11-18T00:00:00Z":
+                strata[f"p_ds_mid_{suf}"].append(item)
+            else:
+                strata[f"p_ds_late_shift_{suf}"].append(item)
+            if ts >= "2026-11-18T06:00:00Z":
+                strata[f"p_ds_reas_paired_{suf}"].append(item)
+        elif era_label == "p_era5_glm53f_clean":
+            strata[f"p_era5_glm53f_clean_{suf}"].append(item)
+            if t_genre == "heartbeat":
+                strata[f"p_era5_glm53f_hb_{suf}"].append(item)
+            elif t_genre == "interactive":
+                strata[f"p_era5_glm53f_interactive_{suf}"].append(item)
+        elif era_label == "p_crossing_a5":
+            strata[f"p_crossing_a5_{suf}"].append(item)
+        elif era_label == "p_era6_qwen38":
+            strata[f"p_era6_qwen38_{suf}"].append(item)
+            if t_genre == "heartbeat":
+                strata[f"p_era6_qwen38_hb_{suf}"].append(item)
+            elif t_genre == "interactive":
+                strata[f"p_era6_qwen38_interactive_{suf}"].append(item)
+            if ts < "2026-12-01T03:25:21Z":
+                strata[f"p_qwen38_prepatch_{suf}"].append(item)
+            else:
+                strata[f"p_qwen38_xhigh_{suf}"].append(item)
+            if conv == "local-conv-504":
+                strata[f"p_qwen38_ph1_conv504_{suf}"].append(item)
+            elif conv in ("local-conv-315", "local-conv-509"):
+                strata[f"p_qwen38_ph2_overnight_{suf}"].append(item)
+            else:
+                strata[f"p_qwen38_ph3_morning_{suf}"].append(item)
+        elif era_label == "p_era7a_glm53_full_return":
+            strata[f"p_era7a_glm53_full_return_{suf}"].append(item)
+            if t_genre == "heartbeat":
+                strata[f"p_era7a_glm53_full_hb_{suf}"].append(item)
+            elif t_genre == "interactive":
+                strata[f"p_era7a_glm53_full_interactive_{suf}"].append(item)
+        elif era_label == "p_era7b_glm53f_return1":
+            strata[f"p_era7b_glm53f_return1_{suf}"].append(item)
+            strata[f"p_return_glm53f_all_{suf}"].append(item)
+            if t_genre == "heartbeat":
+                strata[f"p_era7b_glm53f_return1_hb_{suf}"].append(item)
+                strata[f"p_return_glm53f_all_hb_{suf}"].append(item)
+            elif t_genre == "interactive":
+                strata[f"p_era7b_glm53f_return1_interactive_{suf}"].append(item)
+                strata[f"p_return_glm53f_all_interactive_{suf}"].append(item)
+        elif era_label == "p_era8_glm54_low":
+            strata[f"p_era8_glm54_low_{suf}"].append(item)
+            if t_genre == "heartbeat":
+                strata[f"p_era8_glm54_low_hb_{suf}"].append(item)
+            elif t_genre == "interactive":
+                strata[f"p_era8_glm54_low_interactive_{suf}"].append(item)
+        elif era_label == "p_era9_glm53f_return2":
+            strata[f"p_era9_glm53f_return2_{suf}"].append(item)
+            strata[f"p_return_glm53f_all_{suf}"].append(item)
+            if t_genre == "heartbeat":
+                strata[f"p_era9_glm53f_return2_hb_{suf}"].append(item)
+                strata[f"p_return_glm53f_all_hb_{suf}"].append(item)
+            elif t_genre == "interactive":
+                strata[f"p_era9_glm53f_return2_interactive_{suf}"].append(item)
+                strata[f"p_return_glm53f_all_interactive_{suf}"].append(item)
+        else:
+            raise AssertionError(f"Unhandled Puck era_label: {era_label}")
+
+    # 6a. Puck backend snapshot (431 non-worktree conversations, frozen <= Dec 8)
+    for d in sorted((p for p in PUCK_BACKEND.iterdir() if p.is_dir()), key=_conv_num_sort_key):
+        conv = d.name
+        mf = d / "messages.jsonl"
+        if not mf.exists():
+            continue
+        _rec_hash(mf, f"puck/backend-transcripts/{conv}/messages.jsonl")
+        p_bk_convs_loaded += 1
+        cur_genre = "interactive"
         pending_user = ""
-        pending_ts = ""
+        for line in mf.open(encoding="utf-8", errors="replace"):
+            line = line.strip()
+            if not line:
+                continue
+            o = json.loads(line)
+            if o.get("type") != "message":
+                continue
+            msg = o.get("message") or {}
+            role = msg.get("role")
+            ts = o.get("timestamp") or ""
+            if role == "user":
+                c = msg.get("content")
+                raw_u = " ".join(p.get("text", "") for p in c if p.get("type") == "text") if isinstance(c, list) else str(c or "")
+                cu = strip_user_wrappers(raw_u)
+                if cu:
+                    cur_genre = _classify_puck_user_turn(raw_u)
+                    pending_user = cu if cur_genre == "interactive" else ""
+                else:
+                    # Tool-result or empty system wrapper; keep cur_genre, clear pending_user only if empty wrapper isn't paired
+                    pass
+                p_bk_dropped["user"] += 1
+                continue
+            if role != "assistant":
+                p_bk_dropped[str(role)] += 1
+                continue
+            ag = (msg.get("metadata") or {}).get("agent_id") or ""
+            if ag != PUCK_AGENT_ID:
+                p_bk_dropped["other_agent"] += 1
+                continue
+            rid = msg.get("responseId")
+            if rid:
+                if rid in p_bk_seen_rid:
+                    p_bk_dups += 1
+                    continue
+                p_bk_seen_rid.add(rid)
+            prov = str(msg.get("provider") or "")
+            model = str(msg.get("model") or "")
+            p_bk_models[(prov, model)] += 1
+            cont = msg.get("content")
+            if not isinstance(cont, list):
+                p_bk_dropped["non_list_content"] += 1
+                continue
+
+            # Classify era strictly by per-row (provider, model) + regime boundaries
+            quarantine_key = None
+            era_label = None
+            if model == "claude-sonnet-5-5":
+                quarantine_key = "p_quarantine_sonnet"
+            elif model == "qwen3.7-plus":
+                quarantine_key = "p_quarantine_qwen37"
+            elif model in ("glm-5.3", "z-ai/glm-5.3") and ts < "2026-10-31T01:24:07.546Z":
+                era_label = "p_era1b_w1_local_glm"
+            elif model == "claude-haiku-5-5":
+                era_label = "p_era2_haiku"
+            elif model == "claude-opus-5-5":
+                era_label = "p_era3_opus"
+            elif model == "deepseek-flash":
+                era_label = "p_era4_deepseek"
+            elif model == "glm-5.3-flash":
+                if ts < "2026-11-29T21:00:00Z":
+                    era_label = "p_era5_glm53f_clean"
+                elif ts < "2026-12-01T00:05:00Z":
+                    era_label = "p_crossing_a5"
+                elif ts < "2026-12-02T01:29:00Z":
+                    # 11 stray transition rows in local-conv-510 at 2026-12-01T16:01-16:02Z
+                    quarantine_key = "p_quarantine_transition_glm53f"
+                elif prov == "zai":
+                    era_label = "p_era7b_glm53f_return1"
+                elif prov == "opencode-go":
+                    era_label = "p_era9_glm53f_return2"
+                else:
+                    raise AssertionError(f"Unexpected Puck glm-5.3-flash provider: {prov}/{model} @ {ts} ({conv})")
+            elif model == "qwen3.8-flash":
+                era_label = "p_era6_qwen38"
+            elif model == "glm-5.3" and ts >= "2026-12-01T16:00:00Z":
+                era_label = "p_era7a_glm53_full_return"
+            elif model == "glm-5.4":
+                era_label = "p_era8_glm54_low"
+            else:
+                raise AssertionError(f"Unclassified Puck backend row: {prov}/{model} @ {ts} ({conv})")
+
+            has_think = any(
+                p.get("type") == "thinking" and (p.get("thinking") or p.get("text") or "").strip()
+                for p in cont
+            )
+            usage = msg.get("usage") or {}
+            if era_label:
+                obs_key = (
+                    ("p_era6a_qwen38_prepatch" if ts < "2026-12-01T03:25:21Z" else "p_era6b_qwen38_xhigh")
+                    if era_label == "p_era6_qwen38"
+                    else era_label
+                )
+                _rec_obs_reas(obs_key, conv, has_think, usage)
+                if era_label == "p_era8_glm54_low":
+                    eu = p_era8_conv_usage[conv]
+                    eu["asst_rows"] += 1
+                    if has_think:
+                        eu["has_think_rows"] += 1
+                    eu["usage_reasoning_tokens"] += int(usage.get("reasoning") or 0)
+                    eu["usage_output_tokens"] += int(usage.get("output") or 0)
+                    eu["genres"][cur_genre] += 1
+
+            p_bk_turn_genres[cur_genre] += 1
+            turn_texts = []
+            for part in cont:
+                pt = part.get("type")
+                if pt == "text":
+                    txt = part.get("text") or ""
+                    if not txt.strip():
+                        p_bk_dropped["empty_text"] += 1
+                        continue
+                    turn_texts.append(txt)
+                    item = {
+                        "text": txt, "ts": ts, "conv": conv,
+                        "source": f"p_backend/{conv}", "genre": cur_genre,
+                        "provider": prov, "model": model,
+                    }
+                    if quarantine_key:
+                        strata[f"{quarantine_key}_assistant"].append(item)
+                    else:
+                        _route_puck_item(era_label, "outward", item, ts, conv, cur_genre)
+                elif pt == "thinking":
+                    txt = part.get("thinking") or part.get("text") or ""
+                    if not txt.strip():
+                        p_bk_dropped["empty_thinking"] += 1
+                        continue
+                    item = {
+                        "text": txt, "ts": ts, "conv": conv,
+                        "source": f"p_backend/{conv}", "genre": cur_genre,
+                        "provider": prov, "model": model,
+                    }
+                    if quarantine_key:
+                        strata[f"{quarantine_key}_reasoning"].append(item)
+                    else:
+                        _route_puck_item(era_label, "thinking", item, ts, conv, cur_genre)
+                elif pt == "toolCall":
+                    p_bk_dropped["toolCall"] += 1
+                else:
+                    p_bk_dropped[f"part_{pt}"] += 1
+
+            if era_label and turn_texts and pending_user and cur_genre == "interactive" and era_label not in ("p_crossing_a5",):
+                turn_pairs.append({
+                    "era": era_label, "resident": "puck", "engine": f"{prov}/{model}",
+                    "conv": conv, "ts": ts, "prompt": pending_user, "reply": "\n\n".join(turn_texts),
+                })
+                pending_user = ""
+
+    # 6b. Puck legacy export `default` conversation (Oct 27 - Nov 5, absent from household backend)
+    p_def_path = PUCK_EXPORT / "default" / "transcript.jsonl"
+    p_def_seen: set[str] = set()
+    p_def_dups = 0
+    if p_def_path.exists():
+        _rec_hash(p_def_path, "puck/lifetime-transcripts/default/transcript.jsonl")
+        cur_genre = "interactive"
+        pending_user = ""
+        for line in p_def_path.open(encoding="utf-8", errors="replace"):
+            line = line.strip()
+            if not line:
+                continue
+            o = json.loads(line)
+            sid = o.get("source_line_id")
+            if sid is not None:
+                sk = str(sid)
+                if sk in p_def_seen:
+                    p_def_dups += 1
+                    continue
+                p_def_seen.add(sk)
+            k = o.get("kind")
+            ts = o.get("captured_at") or ""
+            txt = o.get("text") or ""
+            if k == "user":
+                cu = strip_user_wrappers(txt)
+                if cu:
+                    cur_genre = _classify_puck_user_turn(txt)
+                    pending_user = cu if cur_genre == "interactive" else ""
+                p_bk_dropped["default_user"] += 1
+                continue
+            if k not in ("assistant", "reasoning") or not txt.strip():
+                p_bk_dropped[f"default_{k}"] += 1
+                continue
+            item = {"text": txt, "ts": ts, "conv": "default", "source": "p_export/default", "genre": cur_genre}
+            if "2026-11-04T06:00:00Z" <= ts <= "2026-11-04T06:40:00Z" and k == "assistant":
+                strata["p_deepseek_leak_d1"].append(item)
+                continue
+            suf = "outward" if k == "assistant" else "thinking"
+            if ts < "2026-10-31T01:24:07.546Z":
+                era_label = "p_era1b_w1_local_glm"
+            elif ts < "2026-11-01T00:00:00Z":
+                era_label = "p_era2_haiku"
+            elif ts < "2026-11-04T05:54:00Z":
+                era_label = "p_era3_opus"
+            else:
+                era_label = "p_era4_deepseek"
+            _route_puck_item(era_label, suf, item, ts, "default", cur_genre)
+            if k == "assistant" and pending_user and cur_genre == "interactive":
+                turn_pairs.append({
+                    "era": era_label, "resident": "puck", "engine": era_label,
+                    "conv": "default", "ts": ts, "prompt": pending_user, "reply": txt,
+                })
+                pending_user = ""
+
+    # 6c. Export vs Backend coverage audit (Eras 5-9, read-only scan of puck/lifetime-transcripts)
+    exp_cov_raw: dict[str, list[Any]] = defaultdict(lambda: [0, 0, set()])  # outw_w, thk_w, convs
+    for t_path in sorted(PUCK_EXPORT.glob("*/transcript.jsonl")):
+        conv = t_path.parent.name
+        if conv in ("local-conv-1", "local-conv-2", "local-conv-495", "local-conv-502"):
+            continue
+        seen_e: set[str] = set()
         for line in t_path.open(encoding="utf-8", errors="replace"):
             line = line.strip()
             if not line:
@@ -805,147 +1162,85 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
             o = json.loads(line)
             sid = o.get("source_line_id")
             if sid is not None:
-                key = (conv, str(sid))
-                if key in p_local_seen:
-                    p_local_dups += 1
+                sk = str(sid)
+                if sk in seen_e:
                     continue
-                p_local_seen.add(key)
+                seen_e.add(sk)
             k = o.get("kind")
-            ts = o.get("captured_at") or ""
-            txt = o.get("text") or ""
-            if k == "user":
-                if c_genre == "interactive":
-                    cu = strip_user_wrappers(txt)
-                    if cu:
-                        pending_user = cu
-                        pending_ts = ts
-                    else:
-                        pending_user = ""
-                else:
-                    pending_user = ""
-                p_local_dropped["user"] += 1
-                continue
             if k not in ("assistant", "reasoning"):
-                p_local_dropped[str(k)] += 1
                 continue
-            if not txt.strip():
-                p_local_dropped[f"empty_{k}"] += 1
+            txt = (o.get("text") or "").strip()
+            if not txt:
                 continue
-            item = {"text": txt, "ts": ts, "conv": conv, "source": f"p_local/{conv}", "genre": c_genre}
-
-            if conv in ("local-conv-1", "local-conv-2"):
-                strata[f"p_quarantine_sonnet_{k}"].append(item)
+            ts = o.get("captured_at") or ""
+            if ts < "2026-11-19T23:52:00Z":
                 continue
-            if conv in ("local-conv-495", "local-conv-502"):
-                strata[f"p_quarantine_qwen37_{k}"].append(item)
-                continue
-            if conv == "default" and "2026-11-04T06:00:00Z" <= ts <= "2026-11-04T06:40:00Z" and k == "assistant":
-                strata["p_deepseek_leak_d1"].append(item)
-                continue
-
-            suf = "outward" if k == "assistant" else "thinking"
-            # B3 fix: Haiku boundary at 2026-10-31T01:24:07.546Z
-            if ts < "2026-10-31T01:24:07.546Z":
-                era_label = "p_era1b_w1_local_glm"
-                strata[f"p_era1b_w1_local_glm_{suf}"].append(item)
-                if suf == "outward":
-                    strata["p_w1_baseline_outward"].append(item)
-            elif ts < "2026-11-01T00:00:00Z":
-                era_label = "p_era2_haiku"
-                strata[f"p_era2_haiku_{suf}"].append(item)
-            elif ts < "2026-11-04T05:54:00Z":
-                era_label = "p_era3_opus"
-                strata[f"p_era3_opus_{suf}"].append(item)
-            elif ts < "2026-11-19T23:52:00Z":
-                era_label = "p_era4_deepseek"
-                strata[f"p_era4_deepseek_{suf}"].append(item)
-                if suf == "outward" and c_genre in ("heartbeat", "interactive"):
-                    strata[f"p_era4_deepseek_{c_genre}_outward"].append(item)
-                if ts < "2026-11-11T00:00:00Z":
-                    strata[f"p_ds_early_{suf}"].append(item)
-                elif ts < "2026-11-18T00:00:00Z":
-                    strata[f"p_ds_mid_{suf}"].append(item)
-                else:
-                    strata[f"p_ds_late_shift_{suf}"].append(item)
-                if ts >= "2026-11-18T06:00:00Z":
-                    strata[f"p_ds_reas_paired_{suf}"].append(item)
             elif ts < "2026-11-29T21:00:00Z":
-                era_label = "p_era5_glm53f_clean"
-                strata[f"p_era5_glm53f_clean_{suf}"].append(item)
-                if c_genre == "heartbeat":
-                    strata[f"p_era5_glm53f_hb_{suf}"].append(item)
-                elif c_genre == "interactive":
-                    strata[f"p_era5_glm53f_interactive_{suf}"].append(item)
+                ek = "p_era5_glm53f_clean"
             elif ts < "2026-12-01T00:05:00Z":
-                era_label = "p_crossing_a5"
-                strata[f"p_crossing_a5_{suf}"].append(item)
+                ek = "p_crossing_a5"
             elif ts <= "2026-12-01T16:05:00Z":
-                era_label = "p_era6_qwen38"
-                strata[f"p_era6_qwen38_{suf}"].append(item)
-                if c_genre == "heartbeat":
-                    strata[f"p_era6_qwen38_hb_{suf}"].append(item)
-                elif c_genre == "interactive":
-                    strata[f"p_era6_qwen38_interactive_{suf}"].append(item)
-                if ts < "2026-12-01T03:25:21Z":
-                    strata[f"p_qwen38_prepatch_{suf}"].append(item)
-                else:
-                    strata[f"p_qwen38_xhigh_{suf}"].append(item)
-                if conv == "local-conv-504":
-                    strata[f"p_qwen38_ph1_conv504_{suf}"].append(item)
-                elif conv in ("local-conv-315", "local-conv-509"):
-                    strata[f"p_qwen38_ph2_overnight_{suf}"].append(item)
-                else:
-                    strata[f"p_qwen38_ph3_morning_{suf}"].append(item)
+                ek = "p_era6_qwen38"
             elif ts < "2026-12-02T01:30:00Z":
-                era_label = "p_era7a_glm53_full_return"
-                strata[f"p_era7a_glm53_full_return_{suf}"].append(item)
-                if c_genre == "heartbeat":
-                    strata[f"p_era7a_glm53_full_hb_{suf}"].append(item)
-                elif c_genre == "interactive":
-                    strata[f"p_era7a_glm53_full_interactive_{suf}"].append(item)
+                ek = "p_era7a_glm53_full_return"
             elif ts < "2026-12-03T16:25:00Z":
-                era_label = "p_era7b_glm53f_return1"
-                strata[f"p_era7b_glm53f_return1_{suf}"].append(item)
-                strata[f"p_return_glm53f_all_{suf}"].append(item)
-                if c_genre == "heartbeat":
-                    strata[f"p_era7b_glm53f_return1_hb_{suf}"].append(item)
-                    strata[f"p_return_glm53f_all_hb_{suf}"].append(item)
-                elif c_genre == "interactive":
-                    strata[f"p_era7b_glm53f_return1_interactive_{suf}"].append(item)
-                    strata[f"p_return_glm53f_all_interactive_{suf}"].append(item)
+                ek = "p_era7b_glm53f_return1"
             elif ts < "2026-12-04T02:02:54Z":
-                era_label = "p_era8_glm54_low"
-                strata[f"p_era8_glm54_low_{suf}"].append(item)
-                if c_genre == "heartbeat":
-                    strata[f"p_era8_glm54_low_hb_{suf}"].append(item)
-                elif c_genre == "interactive":
-                    strata[f"p_era8_glm54_low_interactive_{suf}"].append(item)
+                ek = "p_era8_glm54_low"
             else:
-                era_label = "p_era9_glm53f_return2"
-                strata[f"p_era9_glm53f_return2_{suf}"].append(item)
-                strata[f"p_return_glm53f_all_{suf}"].append(item)
-                if c_genre == "heartbeat":
-                    strata[f"p_era9_glm53f_return2_hb_{suf}"].append(item)
-                    strata[f"p_return_glm53f_all_hb_{suf}"].append(item)
-                elif c_genre == "interactive":
-                    strata[f"p_era9_glm53f_return2_interactive_{suf}"].append(item)
-                    strata[f"p_return_glm53f_all_interactive_{suf}"].append(item)
+                ek = "p_era9_glm53f_return2"
+            w = len(txt.split())
+            exp_cov_raw[ek][0 if k == "assistant" else 1] += w
+            exp_cov_raw[ek][2].add(conv)
 
-            if k == "assistant" and pending_user and era_label not in ("p_crossing_a5",):
-                turn_pairs.append({
-                    "era": era_label, "resident": "puck", "engine": era_label,
-                    "conv": conv, "ts": ts, "prompt": pending_user, "reply": txt,
-                })
-                pending_user = ""
+    backend_vs_export_cov = {}
+    for ek in [
+        "p_era5_glm53f_clean", "p_crossing_a5", "p_era6_qwen38",
+        "p_era7a_glm53_full_return", "p_era7b_glm53f_return1",
+        "p_era8_glm54_low", "p_era9_glm53f_return2",
+    ]:
+        bk_ow = sum(len(x["text"].split()) for x in strata[f"{ek}_outward"])
+        bk_tw = sum(len(x["text"].split()) for x in strata[f"{ek}_thinking"])
+        bk_cs = {x["conv"] for x in strata[f"{ek}_outward"]} | {x["conv"] for x in strata[f"{ek}_thinking"]}
+        ex_ow, ex_tw, ex_cs = exp_cov_raw[ek]
+        backend_vs_export_cov[ek] = {
+            "export_outw_w": ex_ow,
+            "backend_outw_w": bk_ow,
+            "outw_export_pct_of_backend": round(100.0 * ex_ow / bk_ow, 1) if bk_ow else None,
+            "export_think_w": ex_tw,
+            "backend_think_w": bk_tw,
+            "think_export_pct_of_backend": round(100.0 * ex_tw / bk_tw, 1) if bk_tw else None,
+            "export_convs": len(ex_cs),
+            "backend_convs": len(bk_cs),
+            "convs_missing_from_export": sorted(bk_cs - ex_cs),
+        }
 
-    manifest["puck"]["local_dups_removed"] = p_local_dups
-    manifest["puck"]["local_dropped"] = dict(p_local_dropped)
-    manifest["puck"]["local_conv_genres"] = dict(p_conv_genres)
+    manifest["puck"]["local_source"] = "puck/backend-transcripts (frozen <= 2026-12-08T23:59:59Z, non-worktree) + puck/lifetime-transcripts/default"
+    manifest["puck"]["backend_convs_loaded"] = p_bk_convs_loaded
+    manifest["puck"]["local_dups_removed"] = p_bk_dups + p_def_dups
+    manifest["puck"]["backend_fork_dups_removed"] = p_bk_dups
+    manifest["puck"]["local_dropped"] = dict(p_bk_dropped)
+    manifest["puck"]["backend_models"] = {f"{p}/{m}": c for (p, m), c in sorted(p_bk_models.items())}
+    manifest["puck"]["local_turn_genres"] = dict(p_bk_turn_genres)
+    manifest["puck"]["quarantined_strata"] = {
+        k: {
+            "entries": len(strata.get(k, [])),
+            "raw_words": sum(len(x["text"].split()) for x in strata.get(k, [])),
+        }
+        for k in (
+            "p_quarantine_sonnet_assistant", "p_quarantine_sonnet_reasoning",
+            "p_quarantine_qwen37_assistant", "p_quarantine_qwen37_reasoning",
+            "p_quarantine_transition_glm53f_assistant", "p_quarantine_transition_glm53f_reasoning",
+            "p_deepseek_leak_d1",
+        )
+    }
+    manifest["puck"]["backend_vs_export_coverage"] = backend_vs_export_cov
 
     # -----------------------------------------------------------------------
     # 7. Slork MemFS (slork/memory/desktop-store.tar)
     # -----------------------------------------------------------------------
     s_tar_path = SLORK_ROOT / "memory" / "desktop-store.tar"
+    _rec_hash(s_tar_path, "slork/memory/desktop-store.tar")
     s_md_count = 0
     s_non_md_count = 0
     with tarfile.open(s_tar_path, "r") as tf:
@@ -1013,6 +1308,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
         if not mf.exists():
             s_desk_no_msg += 1
             continue
+        _rec_hash(mf, f"slork/lifetime-transcripts/{conv}/messages.jsonl")
         cwd = ""
         asst_rows_in_conv = 0
         pending_user = ""
@@ -1033,7 +1329,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
             if role == "user":
                 if cwd == "/home/micgao":
                     u = _extract_user_text_from_letta_msg(msg)
-                    pending_user = u if u else ""
+                    pending_user = u if (u and "<heartbeat>" not in u.lower() and "heartbeat" not in u[:120].lower()) else ""
                 else:
                     pending_user = ""
                 s_desk_dropped["user"] += 1
@@ -1056,6 +1352,23 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
             if not isinstance(cont, list):
                 s_desk_dropped["non_list_content"] += 1
                 continue
+            has_think_s = any(
+                p.get("type") == "thinking" and (p.get("thinking") or p.get("text") or "").strip()
+                for p in cont
+            )
+            if model == "glm-5.3-flash":
+                s_obs_k = "s_a1_desk_glm53f" if ts < "2026-12-01T00:00:00Z" else "s_a2_return_glm53f"
+                _rec_obs_reas(s_obs_k, conv, has_think_s, msg.get("usage"))
+            elif model == "qwen3.8-flash":
+                if ts < "2026-12-01T03:24:00Z":
+                    s_obs_k = "s_b0_qwen_prepatch"
+                elif "2026-12-02T01:35:59Z" <= ts <= "2026-12-02T04:39:15Z":
+                    s_obs_k = "s_s3_pin_drift"
+                elif ts < "2026-12-02T06:54:00Z":
+                    s_obs_k = "s_b1_qwen_clean_preexp"
+                else:
+                    s_obs_k = "s_b2_qwen_postexp"
+                _rec_obs_reas(s_obs_k, conv, has_think_s, msg.get("usage"))
             genre = "cli" if cwd == "/home/micgao" else ("repo_idiolect" if cwd.startswith("/srv/goodfellow/repos/idiolect") else "door_hb")
             turn_texts = []
             for part in cont:
@@ -1083,12 +1396,20 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                                 strata["s_glm53f_all_door_hb_outward"].append(item)
                         elif ts >= "2026-12-03T16:30:00Z":
                             strata["s_desk_glm53f_return_outward"].append(item)
+                            if conv not in ("local-conv-573", "local-conv-574", "local-conv-622"):
+                                strata["s_desk_glm53f_return_no_meta_outward"].append(item)
                             if genre == "cli":
                                 strata["s_desk_glm53f_return_cli_outward"].append(item)
                             elif genre == "door_hb":
                                 strata["s_desk_glm53f_return_door_hb_outward"].append(item)
+                                if ts < "2026-12-06T00:00:00Z":
+                                    strata["s_desk_glm53f_return_door_hb_early_outward"].append(item)
+                                else:
+                                    strata["s_desk_glm53f_return_door_hb_late_outward"].append(item)
                             if ts < "2026-12-04T16:40:00Z":
                                 strata["s_desk_glm53f_return_d1_24h_outward"].append(item)
+                                if conv not in ("local-conv-573", "local-conv-574", "local-conv-622"):
+                                    strata["s_desk_glm53f_return_d1_24h_no_meta_outward"].append(item)
                             elif ts < "2026-12-06T16:40:00Z":
                                 strata["s_desk_glm53f_return_d2_3_48_72h_outward"].append(item)
                             else:
@@ -1156,12 +1477,20 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
                                 strata["s_glm53f_all_door_hb_thinking"].append(item)
                         elif ts >= "2026-12-03T16:30:00Z":
                             strata["s_desk_glm53f_return_thinking"].append(item)
+                            if conv not in ("local-conv-573", "local-conv-574", "local-conv-622"):
+                                strata["s_desk_glm53f_return_no_meta_thinking"].append(item)
                             if genre == "cli":
                                 strata["s_desk_glm53f_return_cli_thinking"].append(item)
                             elif genre == "door_hb":
                                 strata["s_desk_glm53f_return_door_hb_thinking"].append(item)
+                                if ts < "2026-12-06T00:00:00Z":
+                                    strata["s_desk_glm53f_return_door_hb_early_thinking"].append(item)
+                                else:
+                                    strata["s_desk_glm53f_return_door_hb_late_thinking"].append(item)
                             if ts < "2026-12-04T16:40:00Z":
                                 strata["s_desk_glm53f_return_d1_24h_thinking"].append(item)
+                                if conv not in ("local-conv-573", "local-conv-574", "local-conv-622"):
+                                    strata["s_desk_glm53f_return_d1_24h_no_meta_thinking"].append(item)
                             elif ts < "2026-12-06T16:40:00Z":
                                 strata["s_desk_glm53f_return_d2_3_48_72h_thinking"].append(item)
                             else:
@@ -1259,6 +1588,7 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
         if not mf.exists():
             s_pi_no_msg += 1
             continue
+        _rec_hash(mf, f"slork/pi-transcripts/{conv}/messages.jsonl")
         c_genre = _classify_slork_pi_genre(mf)
         s_pi_genres[c_genre] += 1
         pending_user = ""
@@ -1382,7 +1712,43 @@ def load_all_corpora() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any],
     manifest["slork"]["pi_dropped"] = dict(s_pi_dropped)
     manifest["slork"]["pi_clean_obj_prefix_check"] = s_pi_obj_clean_check
 
-    return strata, manifest, turn_pairs
+    # Finalize observed reasoning census
+    obs_reas_census: dict[str, Any] = {}
+    for ek, rec in sorted(obs_reas_raw.items()):
+        rows_n = rec["rows"]
+        ht = rec["has_think"]
+        zero_convs = sorted(c for c, cv in rec["by_conv"].items() if cv[1] == 0 and cv[0] >= 5)
+        obs_reas_census[ek] = {
+            "assistant_rows": rows_n,
+            "rows_with_thinking_part": ht,
+            "pct_rows_with_thinking": round(100.0 * ht / rows_n, 1) if rows_n else 0.0,
+            "usage_reasoning_tokens": rec["reas_tok"],
+            "usage_output_tokens": rec["outw_tok"],
+            "zero_thinking_convs_ge5_rows": zero_convs,
+        }
+
+    # Combined corpus digest over sorted input_hashes
+    combo = hashlib.sha256()
+    for k in sorted(input_hashes):
+        combo.update(f"{k}:{input_hashes[k]}\n".encode("utf-8"))
+
+    audit_meta = {
+        "corpus_sha256_digest": combo.hexdigest(),
+        "input_file_count": len(input_hashes),
+        "input_file_sha256": {k: input_hashes[k] for k in sorted(input_hashes)},
+        "observed_reasoning_census": obs_reas_census,
+        "puck_era8_conv_usage": {
+            c: {
+                "asst_rows": v["asst_rows"],
+                "has_think_rows": v["has_think_rows"],
+                "usage_reasoning_tokens": v["usage_reasoning_tokens"],
+                "usage_output_tokens": v["usage_output_tokens"],
+                "genres": dict(v["genres"]),
+            }
+            for c, v in sorted(p_era8_conv_usage.items())
+        },
+    }
+    return strata, manifest, turn_pairs, audit_meta
 
 
 # ---------------------------------------------------------------------------
@@ -1748,6 +2114,24 @@ def analyze_stratum(
                 "epistemic": round(c_epi_v2 * k_scale, 3),
                 "ratio": round(c_deo_v2 / c_epi_v2, 3) if c_epi_v2 else None,
             },
+            "lexical_drivers_per_1k": {
+                "deontic": {
+                    "need_have_to": round(deontic_phrase_cnt * k_scale, 3),
+                    "should": round(token_counts["should"] * k_scale, 3),
+                    "must": round(token_counts["must"] * k_scale, 3),
+                    "cannot": round(token_counts["cannot"] * k_scale, 3),
+                    "ought": round(token_counts["ought"] * k_scale, 3),
+                },
+                "epistemic": {
+                    "maybe": round(token_counts["maybe"] * k_scale, 3),
+                    "might": round(token_counts["might"] * k_scale, 3),
+                    "could": round(token_counts["could"] * k_scale, 3),
+                    "probably": round(token_counts["probably"] * k_scale, 3),
+                    "seems": round((token_counts["seems"] + token_counts["seem"]) * k_scale, 3),
+                    "perhaps": round(token_counts["perhaps"] * k_scale, 3),
+                    "may": round(token_counts["may"] * k_scale, 3),
+                },
+            },
         },
         "let_me_verbs": {
             "total_matched": lm_verb_total,
@@ -1882,8 +2266,10 @@ def conv_cluster_bootstrap_diff(
             continue
         diffs.append(scale * xa / da - scale * xb / db)
     diffs.sort()
-    lo = diffs[int(0.025 * len(diffs))]
-    hi = diffs[int(0.975 * len(diffs))]
+    lo95 = diffs[int(0.025 * len(diffs))]
+    hi95 = diffs[int(0.975 * len(diffs))]
+    lo90 = diffs[int(0.05 * len(diffs))]
+    hi90 = diffs[int(0.95 * len(diffs))]
     p_pos = sum(1 for v in diffs if v >= 0) / len(diffs)
     p_neg = sum(1 for v in diffs if v <= 0) / len(diffs)
     boot_p = min(1.0, 2.0 * min(p_pos, p_neg))
@@ -1893,9 +2279,177 @@ def conv_cluster_bootstrap_diff(
         "point_a": round(pa, 4),
         "point_b": round(pb, 4),
         "diff": round(diff_obs, 4),
-        "ci95": [round(lo, 4), round(hi, 4)],
+        "ci95": [round(lo95, 4), round(hi95, 4)],
+        "ci90": [round(lo90, 4), round(hi90, 4)],
         "boot_p_two_sided": round(boot_p, 4),
+        "small_cluster_warning": min(na, nb) < 15,
     }
+
+
+def conv_permutation_test(
+    rates_a: list[float],
+    rates_b: list[float],
+    max_exact_comb: int = 200_000,
+    n_mc: int = 20_000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Two-sided permutation test on difference in unweighted conversation means (exact for small arms)."""
+    na, nb = len(rates_a), len(rates_b)
+    if na < 2 or nb < 2:
+        return {"n_a": na, "n_b": nb, "p_two_sided": None}
+    mean_a = sum(rates_a) / na
+    mean_b = sum(rates_b) / nb
+    diff_obs = mean_a - mean_b
+    abs_obs = abs(diff_obs)
+    pooled = list(rates_a) + list(rates_b)
+    n = na + nb
+    tot = sum(pooled)
+    eps = 1e-12
+    n_comb = math.comb(n, na)
+    if n_comb <= max_exact_comb:
+        method = "exact"
+        ge = 0
+        for comb in itertools.combinations(pooled, na):
+            sa = sum(comb)
+            sb = tot - sa
+            if abs((sa / na) - (sb / nb)) >= abs_obs - eps:
+                ge += 1
+        p_val = ge / n_comb
+    else:
+        method = f"monte_carlo_{n_mc}"
+        rng = random.Random(seed)
+        ge = 0
+        for _ in range(n_mc):
+            sample = rng.sample(pooled, na)
+            sa = sum(sample)
+            sb = tot - sa
+            if abs((sa / na) - (sb / nb)) >= abs_obs - eps:
+                ge += 1
+        p_val = (ge + 1) / (n_mc + 1)
+    # Also compute unweighted conversation-level bootstrap 90% and 95% CIs for TOST equivalence
+    rng_b = random.Random(seed + 1)
+    bdiffs = []
+    for _ in range(5000):
+        ma = sum(rates_a[rng_b.randrange(na)] for _ in range(na)) / na
+        mb = sum(rates_b[rng_b.randrange(nb)] for _ in range(nb)) / nb
+        bdiffs.append(ma - mb)
+    bdiffs.sort()
+    return {
+        "n_a": na,
+        "n_b": nb,
+        "mean_a": round(mean_a, 4),
+        "mean_b": round(mean_b, 4),
+        "diff_mean": round(diff_obs, 4),
+        "ci95_unweighted": [round(bdiffs[int(0.025 * len(bdiffs))], 4), round(bdiffs[int(0.975 * len(bdiffs))], 4)],
+        "ci90_unweighted": [round(bdiffs[int(0.05 * len(bdiffs))], 4), round(bdiffs[int(0.95 * len(bdiffs))], 4)],
+        "p_two_sided": round(p_val, 4),
+        "method": method,
+    }
+
+
+def conv_weighted_permutation_test(
+    pairs_a: list[tuple[int, int]],
+    pairs_b: list[tuple[int, int]],
+    scale: float = 1000.0,
+    max_exact_comb: int = 200_000,
+    n_mc: int = 20_000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Two-sided permutation test over cluster (num, den) pairs for word-weighted ratio differences."""
+    na, nb = len(pairs_a), len(pairs_b)
+    sum_na, sum_da = sum(x for x, _ in pairs_a), sum(d for _, d in pairs_a)
+    sum_nb, sum_db = sum(x for x, _ in pairs_b), sum(d for _, d in pairs_b)
+    if na < 2 or nb < 2 or sum_da == 0 or sum_db == 0:
+        return {"n_conv_a": na, "n_conv_b": nb, "p_two_sided": None}
+    diff_obs = scale * sum_na / sum_da - scale * sum_nb / sum_db
+    abs_obs = abs(diff_obs)
+    pooled = list(pairs_a) + list(pairs_b)
+    n = na + nb
+    tot_x = sum_na + sum_nb
+    tot_d = sum_da + sum_db
+    eps = 1e-12
+    n_comb = math.comb(n, na)
+    if n_comb <= max_exact_comb:
+        method = "exact"
+        valid = 0
+        ge = 0
+        for comb in itertools.combinations(pooled, na):
+            xa = sum(p[0] for p in comb)
+            da = sum(p[1] for p in comb)
+            xb = tot_x - xa
+            db = tot_d - da
+            if da == 0 or db == 0:
+                continue
+            valid += 1
+            if abs(scale * xa / da - scale * xb / db) >= abs_obs - eps:
+                ge += 1
+        p_val = ge / valid if valid else 1.0
+    else:
+        method = f"monte_carlo_{n_mc}"
+        rng = random.Random(seed)
+        valid = 0
+        ge = 0
+        for _ in range(n_mc):
+            samp = rng.sample(pooled, na)
+            xa = sum(p[0] for p in samp)
+            da = sum(p[1] for p in samp)
+            xb = tot_x - xa
+            db = tot_d - da
+            if da == 0 or db == 0:
+                continue
+            valid += 1
+            if abs(scale * xa / da - scale * xb / db) >= abs_obs - eps:
+                ge += 1
+        p_val = (ge + 1) / (valid + 1) if valid else 1.0
+    return {
+        "n_conv_a": na,
+        "n_conv_b": nb,
+        "diff_weighted": round(diff_obs, 4),
+        "p_two_sided": round(p_val, 4),
+        "method": method,
+    }
+
+
+def spearman_rank_corr(xs: list[float], ys: list[float], n_perm: int = 10_000, seed: int = 42) -> dict[str, Any]:
+    """Spearman rank correlation with tie-averaged ranks and permutation p-value."""
+    n = len(xs)
+    if n < 3 or len(ys) != n:
+        return {"n": n, "rho": None, "p_two_sided": None}
+
+    def _ranks(vals: list[float]) -> list[float]:
+        order = sorted(range(n), key=lambda i: vals[i])
+        r = [0.0] * n
+        i = 0
+        while i < n:
+            j = i + 1
+            while j < n and vals[order[j]] == vals[order[i]]:
+                j += 1
+            avg = (i + 1 + j) / 2.0
+            for k in range(i, j):
+                r[order[k]] = avg
+            i = j
+        return r
+
+    rx = _ranks(xs)
+    ry = _ranks(ys)
+    mx = sum(rx) / n
+    my = sum(ry) / n
+    dx = [v - mx for v in rx]
+    dy = [v - my for v in ry]
+    denom = math.sqrt(sum(a * a for a in dx) * sum(b * b for b in dy))
+    if denom <= 1e-12:
+        return {"n": n, "rho": 0.0, "p_two_sided": 1.0}
+    rho = sum(a * b for a, b in zip(dx, dy)) / denom
+    rng = random.Random(seed)
+    dy_copy = list(dy)
+    ge = 0
+    for _ in range(n_perm):
+        rng.shuffle(dy_copy)
+        r_p = sum(a * b for a, b in zip(dx, dy_copy)) / denom
+        if abs(r_p) >= abs(rho) - 1e-12:
+            ge += 1
+    p_val = (ge + 1) / (n_perm + 1)
+    return {"n": n, "rho": round(rho, 4), "p_two_sided": round(p_val, 4)}
 
 
 def mann_whitney_u_test(rates_a: list[float], rates_b: list[float]) -> dict[str, Any]:
@@ -1980,33 +2534,52 @@ def run_conv_contrast(
     scale: float,
     min_den: int,
 ) -> dict[str, Any]:
-    """Run conversation-cluster bootstrap (all convs) + Mann-Whitney (convs >= min_den)."""
-    pairs_a = [(v[num_idx], v[den_idx]) for v in stats_a.values() if v[den_idx] > 0]
-    pairs_b = [(v[num_idx], v[den_idx]) for v in stats_b.values() if v[den_idx] > 0]
+    """
+    Run conversation-level inference:
+      - Primary: unweighted Mann-Whitney U + exact/MC permutation over conversations >= min_den
+      - Sensitivity: word-weighted cluster bootstrap + weighted cluster permutation over all convs
+    """
+    vals_a = [v for _, v in sorted(stats_a.items())]
+    vals_b = [v for _, v in sorted(stats_b.items())]
+    pairs_a = [(v[num_idx], v[den_idx]) for v in vals_a if v[den_idx] > 0]
+    pairs_b = [(v[num_idx], v[den_idx]) for v in vals_b if v[den_idx] > 0]
     if num_idx == 3 and den_idx == 4:
-        # Contraction ratio: num=cc, den=cc+cu
-        pairs_a = [(v[3], v[3] + v[4]) for v in stats_a.values() if (v[3] + v[4]) > 0]
-        pairs_b = [(v[3], v[3] + v[4]) for v in stats_b.values() if (v[3] + v[4]) > 0]
+        pairs_a = [(v[3], v[3] + v[4]) for v in vals_a if (v[3] + v[4]) > 0]
+        pairs_b = [(v[3], v[3] + v[4]) for v in vals_b if (v[3] + v[4]) > 0]
     elif num_idx == 7 and den_idx == 8:
-        # Deo:Epi ratio: num=deo, den=epi
-        pairs_a = [(v[7], v[8]) for v in stats_a.values() if v[8] > 0]
-        pairs_b = [(v[7], v[8]) for v in stats_b.values() if v[8] > 0]
+        pairs_a = [(v[7], v[8]) for v in vals_a if v[8] > 0]
+        pairs_b = [(v[7], v[8]) for v in vals_b if v[8] > 0]
 
     boot = conv_cluster_bootstrap_diff(pairs_a, pairs_b, scale=scale)
+    perm_w = conv_weighted_permutation_test(pairs_a, pairs_b, scale=scale)
 
-    # For MWU, filter by prose_words (index 0) >= min_den
+    # For unweighted MWU and permutation, filter by prose_words (index 0) >= min_den
     if num_idx == 3 and den_idx == 4:
-        ra = [v[3] / (v[3] + v[4]) for v in stats_a.values() if v[0] >= min_den and (v[3] + v[4]) > 0]
-        rb = [v[3] / (v[3] + v[4]) for v in stats_b.values() if v[0] >= min_den and (v[3] + v[4]) > 0]
+        ra = [v[3] / (v[3] + v[4]) for v in vals_a if v[0] >= min_den and (v[3] + v[4]) > 0]
+        rb = [v[3] / (v[3] + v[4]) for v in vals_b if v[0] >= min_den and (v[3] + v[4]) > 0]
     elif num_idx == 7 and den_idx == 8:
-        ra = [v[7] / v[8] for v in stats_a.values() if v[0] >= min_den and v[8] > 0]
-        rb = [v[7] / v[8] for v in stats_b.values() if v[0] >= min_den and v[8] > 0]
+        ra = [v[7] / v[8] for v in vals_a if v[0] >= min_den and v[8] > 0]
+        rb = [v[7] / v[8] for v in vals_b if v[0] >= min_den and v[8] > 0]
     else:
-        ra = [scale * v[num_idx] / v[0] for v in stats_a.values() if v[0] >= min_den]
-        rb = [scale * v[num_idx] / v[0] for v in stats_b.values() if v[0] >= min_den]
+        ra = [scale * v[num_idx] / v[0] for v in vals_a if v[0] >= min_den]
+        rb = [scale * v[num_idx] / v[0] for v in vals_b if v[0] >= min_den]
 
     mwu = mann_whitney_u_test(ra, rb)
-    return {"cluster_bootstrap": boot, "mann_whitney": mwu, "mwu_min_prose_w": min_den}
+    perm_u = conv_permutation_test(ra, rb)
+    p_mwu = mwu.get("p_two_sided")
+    p_boot = boot.get("boot_p_two_sided")
+    agree = None
+    if p_mwu is not None and p_boot is not None:
+        agree = "agree" if ((p_mwu < 0.05) == (p_boot < 0.05)) else "disagree"
+    return {
+        "primary_test": "mann_whitney_and_perm_unweighted",
+        "mann_whitney": mwu,
+        "permutation_unweighted": perm_u,
+        "permutation_weighted": perm_w,
+        "cluster_bootstrap": boot,
+        "mwu_min_prose_w": min_den,
+        "test_agreement_alpha05": agree,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2057,8 +2630,8 @@ def compute_keyness(
             rows_a.append(item)
         else:
             rows_b.append(item)
-    rows_a.sort(key=lambda x: x["log_odds_z"], reverse=True)
-    rows_b.sort(key=lambda x: x["log_odds_z"])
+    rows_a.sort(key=lambda x: (-x["log_odds_z"], x["word"]))
+    rows_b.sort(key=lambda x: (x["log_odds_z"], x["word"]))
     return {"top_a": rows_a[:top_n], "top_b": rows_b[:top_n]}
 
 
@@ -2329,8 +2902,8 @@ def _build_conv_windows(
 
 
 def _eval_centroid_classifier(
-    train_data: list[tuple[str, list[float]]],
-    test_data: list[tuple[str, list[float]]],
+    train_data: list[tuple[str, list[float], str]],
+    test_data: list[tuple[str, list[float], str]],
     classes: list[str],
 ) -> dict[str, Any]:
     """Z-score on train set only, then classify test set by Cosine Delta & Burrows' Delta centroids."""
@@ -2338,7 +2911,7 @@ def _eval_centroid_classifier(
     means = []
     stds = []
     for j in range(dim):
-        col = [v[j] for _, v in train_data]
+        col = [v[j] for _, v, _ in train_data]
         mu = statistics.mean(col)
         sd = statistics.stdev(col) if len(col) > 1 else 1.0
         means.append(mu)
@@ -2349,13 +2922,33 @@ def _eval_centroid_classifier(
 
     centroids: dict[str, list[float]] = {}
     for cls in classes:
-        vecs = [_z(v) for c, v in train_data if c == cls]
+        vecs = [_z(v) for c, v, _ in train_data if c == cls]
         centroids[cls] = [sum(v[j] for v in vecs) / len(vecs) for j in range(dim)]
+
+    train_convs = {cv for _, _, cv in train_data}
+    test_convs = {cv for _, _, cv in test_data}
+    conv_overlap = sorted(train_convs & test_convs)
+    test_convs_by_class: dict[str, int] = {}
+    test_windows_by_class: dict[str, int] = {}
+    max_conv_share_by_class: dict[str, dict[str, Any]] = {}
+    for c in classes:
+        c_convs = Counter(cv for tc, _, cv in test_data if tc == c)
+        tot_w = sum(c_convs.values())
+        if tot_w > 0:
+            test_convs_by_class[c] = len(c_convs)
+            test_windows_by_class[c] = tot_w
+            top_c, top_n = c_convs.most_common(1)[0]
+            max_conv_share_by_class[c] = {
+                "conv": top_c,
+                "windows": top_n,
+                "total_windows": tot_w,
+                "share": round(top_n / tot_w, 4),
+            }
 
     def _score(metric: str) -> dict[str, Any]:
         conf: dict[str, dict[str, int]] = {c: {c2: 0 for c2 in classes} for c in classes}
         correct = 0
-        for true_c, v in test_data:
+        for true_c, v, _ in test_data:
             zv = _z(v)
             best_c = min(
                 classes,
@@ -2364,7 +2957,15 @@ def _eval_centroid_classifier(
             conf[true_c][best_c] += 1
             if best_c == true_c:
                 correct += 1
-        acc = correct / len(test_data) if test_data else 0.0
+        n_test = len(test_data)
+        acc = correct / n_test if n_test else 0.0
+        present = [c for c in classes if sum(conf[c].values()) > 0]
+        recalls = {
+            c: round(conf[c][c] / sum(conf[c].values()), 4)
+            for c in present
+        }
+        maj_base = max((sum(conf[c].values()) for c in present), default=0) / n_test if n_test else 0.0
+        bal_acc = round(statistics.mean(recalls.values()), 4) if len(present) >= 2 else None
         f1s = []
         for c in classes:
             tp = conf[c][c]
@@ -2375,9 +2976,19 @@ def _eval_centroid_classifier(
             f1s.append((2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0)
         return {
             "accuracy": round(acc, 4),
+            "balanced_accuracy": bal_acc,
+            "majority_baseline": round(maj_base, 4),
+            "single_class_test_recall_only": len(present) < 2,
+            "per_class_recall": recalls,
             "macro_f1": round(statistics.mean(f1s), 4),
-            "n_test": len(test_data),
+            "n_test": n_test,
             "n_train": len(train_data),
+            "n_test_convs": len(test_convs),
+            "n_train_convs": len(train_convs),
+            "test_convs_by_class": test_convs_by_class,
+            "test_windows_by_class": test_windows_by_class,
+            "train_test_conv_overlap": conv_overlap,
+            "max_conv_window_share_by_class": max_conv_share_by_class,
             "confusion": conf,
         }
 
@@ -2393,10 +3004,12 @@ def _conv_grouped_kfold_cv(
     """Conversation-grouped k-fold CV (falls back to min conv count across classes)."""
     rng = random.Random(seed)
     conv_groups: dict[str, list[tuple[str, list[dict[str, Any]]]]] = {}
+    n_convs_by_class: dict[str, int] = {}
     for cls in classes:
         by_c: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for w in labeled_windows[cls]:
             by_c[w["conv"]].append(w)
+        n_convs_by_class[cls] = len(by_c)
         items = list(by_c.items())
         rng.shuffle(items)
         conv_groups[cls] = items
@@ -2421,7 +3034,6 @@ def _conv_grouped_kfold_cv(
         if not train_data or not test_data:
             continue
         total_test += len(test_data)
-        # Compute fold predictions directly
         dim = len(train_data[0][1])
         means = [statistics.mean([v[j] for _, v in train_data]) for j in range(dim)]
         stds = [
@@ -2448,7 +3060,12 @@ def _conv_grouped_kfold_cv(
             conf[tc][pc] += 1
             if tc == pc:
                 correct += 1
-        acc = correct / len(preds) if preds else 0.0
+        n_p = len(preds)
+        acc = correct / n_p if n_p else 0.0
+        present = [c for c in classes if sum(conf[c].values()) > 0]
+        recalls = {c: round(conf[c][c] / sum(conf[c].values()), 4) for c in present}
+        maj_base = max((sum(conf[c].values()) for c in present), default=0) / n_p if n_p else 0.0
+        bal_acc = round(statistics.mean(recalls.values()), 4) if len(present) >= 2 else None
         f1s = []
         for c in classes:
             tp = conf[c][c]
@@ -2459,8 +3076,12 @@ def _conv_grouped_kfold_cv(
             f1s.append((2 * p * r / (p + r)) if (p + r) > 0 else 0.0)
         return {
             "accuracy": round(acc, 4),
+            "balanced_accuracy": bal_acc,
+            "majority_baseline": round(maj_base, 4),
+            "per_class_recall": recalls,
             "macro_f1": round(statistics.mean(f1s), 4),
-            "n_windows": len(preds),
+            "n_windows": n_p,
+            "n_convs_by_class": n_convs_by_class,
             "n_folds": effective_k,
             "confusion": conf,
         }
@@ -2472,8 +3093,7 @@ def run_blind_classification(
     strata: dict[str, list[dict[str, Any]]],
     fw_list: list[str],
 ) -> dict[str, Any]:
-    """Run all 4 blind held-out classification experiments on 1k-word conversation-grouped windows."""
-    # Prebuild windows once per stratum
+    """Run all blind held-out classification experiments on 1k-word conversation-grouped windows."""
     win_keys = [
         "p_era5_glm53f_clean_thinking", "p_era5_glm53f_clean_outward",
         "p_era6_qwen38_thinking", "p_era6_qwen38_outward",
@@ -2488,9 +3108,23 @@ def run_blind_classification(
     ]
     wcache = {k: _build_conv_windows(strata.get(k, []), fw_list, 1000) for k in win_keys}
 
+    def _tag(prefix: str, label: str, wins: list[dict[str, Any]]) -> list[tuple[str, list[float], str]]:
+        return [(label, w["vec"], f"{prefix}:{w['conv']}") for w in wins]
+
+    def _filter_no_overlap(
+        tr: list[tuple[str, list[float], str]], te: list[tuple[str, list[float], str]]
+    ) -> list[tuple[str, list[float], str]]:
+        tr_convs = {cv for _, _, cv in tr}
+        return [row for row in te if row[2] not in tr_convs]
+
     out: dict[str, Any] = {
         "window_words": 1000,
         "window_counts": {k: len(v) for k, v in wcache.items()},
+        "training_set_definitions": {
+            "puck_pre_return_engine": "p_era5_glm53f_clean (GLM) + p_era6_qwen38 (Qwen)",
+            "slork_pre_return_engine": "s_all_glm53f (Pi + Desktop A1 GLM) + s_desk_qwen38_all_preexp (B0 + B1 Qwen)",
+            "pre_glm_author": "p_era5_glm53f_clean (Puck) + s_all_glm53f (Slork)",
+        },
     }
 
     for ch, p_glm, p_qwen, p_ret, p_ret_full, p_g54, s_glm, s_ret, s_qwen, s_qpost, j_qwen in [
@@ -2504,21 +3138,21 @@ def run_blind_classification(
          "s_desk_qwen38_all_preexp_outward", "s_desk_qwen38_postexp_outward", "j_all_outward"),
     ]:
         # 1a. Cross-resident Engine ID: Train Puck -> Test Slork (pre-return) + Juniper
-        tr_puck = [("GLM", w["vec"]) for w in wcache[p_glm]] + [("Qwen", w["vec"]) for w in wcache[p_qwen]]
-        te_slork = [("GLM", w["vec"]) for w in wcache[s_glm]] + [("Qwen", w["vec"]) for w in wcache[s_qwen]]
-        te_juniper = [("Qwen", w["vec"]) for w in wcache[j_qwen]]
+        tr_puck = _tag("puck", "GLM", wcache[p_glm]) + _tag("puck", "Qwen", wcache[p_qwen])
+        te_slork = _tag("slork", "GLM", wcache[s_glm]) + _tag("slork", "Qwen", wcache[s_qwen])
+        te_juniper = _tag("juniper", "Qwen", wcache[j_qwen])
         out[f"exp1a_train_puck_test_slork_engine_{ch}"] = _eval_centroid_classifier(tr_puck, te_slork, ["GLM", "Qwen"])
         out[f"exp1a_train_puck_test_juniper_engine_{ch}"] = _eval_centroid_classifier(tr_puck, te_juniper, ["GLM", "Qwen"])
 
         # 1b. Cross-resident Engine ID: Train Slork (pre-return) -> Test Puck + Juniper
-        tr_slork = [("GLM", w["vec"]) for w in wcache[s_glm]] + [("Qwen", w["vec"]) for w in wcache[s_qwen]]
-        te_puck = [("GLM", w["vec"]) for w in wcache[p_glm]] + [("Qwen", w["vec"]) for w in wcache[p_qwen]]
+        tr_slork = _tag("slork", "GLM", wcache[s_glm]) + _tag("slork", "Qwen", wcache[s_qwen])
+        te_puck = _tag("puck", "GLM", wcache[p_glm]) + _tag("puck", "Qwen", wcache[p_qwen])
         out[f"exp1b_train_slork_test_puck_engine_{ch}"] = _eval_centroid_classifier(tr_slork, te_puck, ["GLM", "Qwen"])
         out[f"exp1b_train_slork_test_juniper_engine_{ch}"] = _eval_centroid_classifier(tr_slork, te_juniper, ["GLM", "Qwen"])
 
         # 2. Cross-engine Author ID: Train GLM (Puck vs Slork) -> Test Qwen (Puck vs Slork)
-        tr_glm_auth = [("Puck", w["vec"]) for w in wcache[p_glm]] + [("Slork", w["vec"]) for w in wcache[s_glm]]
-        te_qwen_auth = [("Puck", w["vec"]) for w in wcache[p_qwen]] + [("Slork", w["vec"]) for w in wcache[s_qwen]]
+        tr_glm_auth = _tag("puck", "Puck", wcache[p_glm]) + _tag("slork", "Slork", wcache[s_glm])
+        te_qwen_auth = _tag("puck", "Puck", wcache[p_qwen]) + _tag("slork", "Slork", wcache[s_qwen])
         out[f"exp2_cross_engine_author_glm_to_qwen_{ch}"] = _eval_centroid_classifier(tr_glm_auth, te_qwen_auth, ["Puck", "Slork"])
 
         # 3. Fixed-engine 3-resident Author ID on Qwen 3.8 (Juniper vs Puck vs Slork)
@@ -2533,20 +3167,31 @@ def run_blind_classification(
             ["Puck", "Slork"],
         )
 
-        # 5. Round 3 Zero-Shot Temporal A-B-A Return Validation (trained strictly on pre-return!)
-        te_s_aba = [("GLM", w["vec"]) for w in wcache[s_ret]] + [("Qwen", w["vec"]) for w in wcache[s_qpost]]
+        # 5. Zero-Shot Temporal A-B-A Return Validation
+        te_s_aba = _tag("slork", "GLM", wcache[s_ret]) + _tag("slork", "Qwen", wcache[s_qpost])
         out[f"exp5a_engine_train_puck_test_slork_aba_return_{ch}"] = _eval_centroid_classifier(tr_puck, te_s_aba, ["GLM", "Qwen"])
         out[f"exp5b_engine_train_slork_pre_test_slork_aba_return_{ch}"] = _eval_centroid_classifier(tr_slork, te_s_aba, ["GLM", "Qwen"])
-        te_p_ret = [("GLM", w["vec"]) for w in wcache[p_ret]]
+        te_s_aba_noov = _filter_no_overlap(tr_slork, te_s_aba)
+        if te_s_aba_noov and len(te_s_aba_noov) != len(te_s_aba):
+            out[f"exp5b_no_conv_overlap_{ch}"] = _eval_centroid_classifier(tr_slork, te_s_aba_noov, ["GLM", "Qwen"])
+
+        te_p_ret = _tag("puck", "GLM", wcache[p_ret])
         out[f"exp5c_engine_train_slork_pre_test_puck_return_flash_{ch}"] = _eval_centroid_classifier(tr_slork, te_p_ret, ["GLM", "Qwen"])
         out[f"exp5d_engine_train_puck_pre_test_puck_return_flash_{ch}"] = _eval_centroid_classifier(tr_puck, te_p_ret, ["GLM", "Qwen"])
+        te_p_ret_noov = _filter_no_overlap(tr_puck, te_p_ret)
+        if te_p_ret_noov and len(te_p_ret_noov) != len(te_p_ret):
+            out[f"exp5d_no_conv_overlap_{ch}"] = _eval_centroid_classifier(tr_puck, te_p_ret_noov, ["GLM", "Qwen"])
+
         if wcache[p_g54]:
-            te_p_g54 = [("GLM", w["vec"]) for w in wcache[p_g54]]
+            te_p_g54 = _tag("puck", "GLM", wcache[p_g54])
             out[f"exp5e_engine_train_puck_pre_test_puck_glm54_{ch}"] = _eval_centroid_classifier(tr_puck, te_p_g54, ["GLM", "Qwen"])
-        te_ret_auth = [("Puck", w["vec"]) for w in wcache[p_ret]] + [("Slork", w["vec"]) for w in wcache[s_ret]]
+        te_ret_auth = _tag("puck", "Puck", wcache[p_ret]) + _tag("slork", "Slork", wcache[s_ret])
         out[f"exp5f_author_train_pre_glm_test_return_glm_{ch}"] = _eval_centroid_classifier(tr_glm_auth, te_ret_auth, ["Puck", "Slork"])
-        # Also test GLM->Qwen author ID on larger post-exposure Slork Qwen windows
-        te_qwen_all_auth = [("Puck", w["vec"]) for w in wcache[p_qwen]] + [("Slork", w["vec"]) for w in (wcache[s_qwen] + wcache[s_qpost])]
+        te_ret_auth_noov = _filter_no_overlap(tr_glm_auth, te_ret_auth)
+        if te_ret_auth_noov and len(te_ret_auth_noov) != len(te_ret_auth):
+            out[f"exp5f_no_conv_overlap_{ch}"] = _eval_centroid_classifier(tr_glm_auth, te_ret_auth_noov, ["Puck", "Slork"])
+
+        te_qwen_all_auth = _tag("puck", "Puck", wcache[p_qwen]) + _tag("slork", "Slork", wcache[s_qwen] + wcache[s_qpost])
         out[f"exp5g_cross_engine_author_glm_to_all_qwen_{ch}"] = _eval_centroid_classifier(tr_glm_auth, te_qwen_all_auth, ["Puck", "Slork"])
 
     return out
@@ -2740,66 +3385,307 @@ def compute_essay_mtld_sensitivity(strata: dict[str, list[dict[str, Any]]]) -> d
     }
 
 
+def compute_slork_return_drift_audit(
+    strata: dict[str, list[dict[str, Any]]],
+    conv_cache: dict[str, dict[str, list[int]]],
+    results_strata: dict[str, Any],
+) -> dict[str, Any]:
+    """Audit Slork A2 late-week drift within door_hb, reflexivity sensitivity, and modality decomposition."""
+    hb_items = strata.get("s_desk_glm53f_return_door_hb_thinking", [])
+    by_conv: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for it in hb_items:
+        by_conv[it["conv"]].append(it)
+
+    conv_rows = []
+    for conv, its in by_conv.items():
+        t0 = min(i["ts"] for i in its)
+        r = analyze_stratum(its, compute_richness=False, compute_fw=False)
+        pw = r["prose_words"]
+        if pw == 0:
+            continue
+        deo = r["modality_sensitivity"]["v0_orig"]["deontic"]
+        epi = r["modality_sensitivity"]["v0_orig"]["epistemic"]
+        ratio = r["modality_sensitivity"]["v0_orig"]["ratio"]
+        conv_rows.append((t0, conv, pw, deo, epi, ratio))
+    conv_rows.sort()
+
+    ge1000 = [row for row in conv_rows if row[2] >= 1000 and row[5] is not None]
+    xs_time = list(range(len(ge1000)))
+    sp_ratio = spearman_rank_corr(xs_time, [r[5] for r in ge1000])
+    sp_deo = spearman_rank_corr(xs_time, [r[3] for r in ge1000])
+    sp_epi = spearman_rank_corr(xs_time, [r[4] for r in ge1000])
+
+    # Day-1 conv-573 share
+    d1_t = strata.get("s_desk_glm53f_return_d1_24h_thinking", [])
+    d1_o = strata.get("s_desk_glm53f_return_d1_24h_outward", [])
+    d1_t_tot = sum(len(x["text"].split()) for x in d1_t) or 1
+    d1_t_573 = sum(len(x["text"].split()) for x in d1_t if x["conv"] == "local-conv-573")
+    d1_o_tot = sum(len(x["text"].split()) for x in d1_o) or 1
+    d1_o_573 = sum(len(x["text"].split()) for x in d1_o if x["conv"] == "local-conv-573")
+
+    # Modality driver table across key strata
+    driver_strata = [
+        "s_desk_glm53f_thinking",
+        "s_desk_qwen38_clean_preexp_thinking",
+        "s_desk_qwen38_postexp_thinking",
+        "s_desk_glm53f_return_thinking",
+        "s_desk_glm53f_door_hb_thinking",
+        "s_desk_qwen38_all_xhigh_door_hb_thinking",
+        "s_desk_glm53f_return_door_hb_early_thinking",
+        "s_desk_glm53f_return_door_hb_late_thinking",
+        "p_era5_glm53f_clean_thinking",
+        "p_era6_qwen38_thinking",
+        "p_era7a_glm53_full_return_thinking",
+        "p_era7b_glm53f_return1_thinking",
+        "p_era8_glm54_low_thinking",
+        "p_era9_glm53f_return2_thinking",
+    ]
+    driver_table = {}
+    for nm in driver_strata:
+        rs = results_strata.get(nm)
+        if rs and rs.get("prose_words", 0) > 0:
+            ms = rs["modality_sensitivity"]
+            driver_table[nm] = {
+                "prose_words": rs["prose_words"],
+                "deontic_v0_1k": ms["v0_orig"]["deontic"],
+                "epistemic_v0_1k": ms["v0_orig"]["epistemic"],
+                "deo_epi_v0": ms["v0_orig"]["ratio"],
+                "deo_epi_v1": ms["v1_minimal"]["ratio"],
+                "drivers_per_1k": ms["lexical_drivers_per_1k"],
+            }
+
+    return {
+        "door_hb_early_vs_late_cutoff_utc": "2026-12-06T00:00:00Z",
+        "door_hb_convs_total": len(conv_rows),
+        "door_hb_convs_early_dec3_5": sum(1 for r in conv_rows if r[0] < "2026-12-06"),
+        "door_hb_convs_late_dec6_8": sum(1 for r in conv_rows if r[0] >= "2026-12-06"),
+        "door_hb_spearman_time_vs_deo_epi_ge1000w": sp_ratio,
+        "door_hb_spearman_time_vs_deontic_ge1000w": sp_deo,
+        "door_hb_spearman_time_vs_epistemic_ge1000w": sp_epi,
+        "day1_conv573_share": {
+            "thinking_words_573": d1_t_573,
+            "thinking_words_total": d1_t_tot,
+            "thinking_share_pct": round(100.0 * d1_t_573 / d1_t_tot, 1),
+            "outward_words_573": d1_o_573,
+            "outward_words_total": d1_o_tot,
+            "outward_share_pct": round(100.0 * d1_o_573 / d1_o_tot, 1),
+        },
+        "no_meta_study_sensitivity": {
+            "excluded_convs": ["local-conv-573", "local-conv-574", "local-conv-622"],
+            "a2_all_think_deo_epi": results_strata["s_desk_glm53f_return_thinking"]["modality_sensitivity"]["v0_orig"]["ratio"],
+            "a2_no_meta_think_deo_epi": results_strata["s_desk_glm53f_return_no_meta_thinking"]["modality_sensitivity"]["v0_orig"]["ratio"],
+            "d1_all_think_deo_epi": results_strata["s_desk_glm53f_return_d1_24h_thinking"]["modality_sensitivity"]["v0_orig"]["ratio"],
+            "d1_no_meta_think_deo_epi": results_strata["s_desk_glm53f_return_d1_24h_no_meta_thinking"]["modality_sensitivity"]["v0_orig"]["ratio"],
+            "a2_all_outw_1sg": results_strata["s_desk_glm53f_return_outward"]["pronouns_per_1k"]["1sg"],
+            "a2_no_meta_outw_1sg": results_strata["s_desk_glm53f_return_no_meta_outward"]["pronouns_per_1k"]["1sg"],
+        },
+        "modality_driver_table": driver_table,
+    }
+
+
+def compute_puck_era8_conv_audit(
+    strata: dict[str, list[dict[str, Any]]],
+    puck_era8_conv_usage: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Per-conversation forensic breakdown of Puck Era 8 (zai/glm-5.4 low)."""
+    outw_by_c: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    thk_by_c: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for it in strata.get("p_era8_glm54_low_outward", []):
+        outw_by_c[it["conv"]].append(it)
+    for it in strata.get("p_era8_glm54_low_thinking", []):
+        thk_by_c[it["conv"]].append(it)
+    all_convs = sorted(set(outw_by_c) | set(thk_by_c) | set(puck_era8_conv_usage))
+    tot_ow = sum(len(x["text"].split()) for x in strata.get("p_era8_glm54_low_outward", [])) or 1
+    out = {}
+    for c in all_convs:
+        ro = analyze_stratum(outw_by_c.get(c, []), compute_richness=False, compute_fw=False)
+        rt = analyze_stratum(thk_by_c.get(c, []), compute_richness=False, compute_fw=False)
+        u = puck_era8_conv_usage.get(c, {})
+        out[c] = {
+            "asst_rows": u.get("asst_rows", 0),
+            "has_think_rows": u.get("has_think_rows", 0),
+            "usage_reasoning_tokens": u.get("usage_reasoning_tokens", 0),
+            "genres": u.get("genres", {}),
+            "outw_entries": ro["n_entries"],
+            "outw_raw_words": ro["raw_words"],
+            "outw_prose_words": ro["prose_words"],
+            "outw_share_of_era8_pct": round(100.0 * ro["raw_words"] / tot_ow, 1),
+            "outw_1sg_1k": ro["pronouns_per_1k"]["1sg"] if ro["prose_words"] else None,
+            "outw_rather_than_1k": ro["modality_discourse_per_1k"]["rather_than"] if ro["prose_words"] else None,
+            "outw_rather_than_count": ro["modality_discourse_per_1k"]["rather_than_count"] if ro["prose_words"] else 0,
+            "outw_contr_ratio": ro["contractions"]["ratio"] if ro["prose_words"] else None,
+            "outw_exclaims": ro["punctuation_per_1k_prose"]["exclaims_count"] if ro["prose_words"] else 0,
+            "think_entries": rt["n_entries"],
+            "think_raw_words": rt["raw_words"],
+            "think_prose_words": rt["prose_words"],
+            "think_deo_epi_v0": rt["modality_sensitivity"]["v0_orig"]["ratio"] if rt["prose_words"] else None,
+            "think_meta_tone_per_1k_entries": rt["modality_discourse_per_1k"]["meta_tone_plan_per_1k_entries"] if rt["prose_words"] else None,
+        }
+    return out
+
+
+def compute_equivalence_tests(
+    conv_tests: dict[str, Any],
+    margin_frac: float = 0.25,
+) -> dict[str, Any]:
+    """
+    TOST equivalence checks on return-to-baseline contrasts using a +/-25% margin of the observed A->B shift.
+    Evaluates whether the 90% CI falls wholly within [-margin, +margin].
+    """
+    specs = [
+        ("slork_a2_vs_a1_think_deo_epi", "s_aba_a2_vs_a1_thinking_deo_epi", "s_desk_qwen_vs_desk_glm_thinking_deo_epi"),
+        ("slork_a2_vs_a1_door_hb_deo_epi", "s_aba_hb_a2_vs_a1_thinking_deo_epi", "s_aba_hb_bxhigh_vs_a1_thinking_deo_epi"),
+        ("slork_a2_vs_a1_outw_rather_than", "s_aba_a2_vs_a1_outward_rather_than", "s_desk_qwen_vs_desk_glm_outward_rather_than"),
+        ("slork_a2_vs_a1_outw_1sg", "s_aba_a2_vs_a1_outward_1sg", "s_desk_qwen_vs_desk_glm_outward_1sg"),
+        ("slork_a2_vs_a1_outw_contr", "s_aba_a2_vs_a1_outward_contr", "s_aba_bxhigh_vs_a2_return_outward_contr"),
+        ("puck_ret_flash_vs_era5_think_deo_epi", "p_return_flash_vs_era5_flash_thinking_deo_epi", "p_qwen38_vs_glm53f_thinking_deo_epi"),
+        ("puck_ret_flash_vs_era5_outw_rather_than", "p_return_flash_vs_era5_flash_outward_rather_than", "p_qwen38_vs_glm53f_outward_rather_than"),
+        ("puck_ret_flash_vs_era5_outw_contr", "p_return_flash_vs_era5_flash_outward_contr", "p_qwen38_vs_glm53f_outward_contr"),
+        ("puck_ret_flash_vs_era5_outw_1sg", "p_return_flash_vs_era5_flash_outward_1sg", "p_qwen38_vs_glm53f_outward_1sg"),
+    ]
+    out: dict[str, Any] = {"margin_fraction_of_ab_shift": margin_frac, "contrasts": {}}
+    for label, ret_key, ab_key in specs:
+        rt = conv_tests.get(ret_key)
+        ab = conv_tests.get(ab_key)
+        if not rt or not ab:
+            continue
+        ab_diff_w = abs(ab["cluster_bootstrap"].get("diff", 0.0))
+        margin = round(margin_frac * ab_diff_w, 4)
+        ci90_w = rt["cluster_bootstrap"].get("ci90")
+        ci90_u = rt["permutation_unweighted"].get("ci90_unweighted")
+        pass_w = bool(ci90_w and margin > 0 and ci90_w[0] >= -margin and ci90_w[1] <= margin)
+        pass_u = bool(ci90_u and margin > 0 and ci90_u[0] >= -margin and ci90_u[1] <= margin)
+        out["contrasts"][label] = {
+            "ab_ref_contrast": ab_key,
+            "ab_effect_pooled": round(ab_diff_w, 4),
+            "equiv_margin": margin,
+            "return_diff_weighted": rt["cluster_bootstrap"].get("diff"),
+            "return_ci90_weighted": ci90_w,
+            "passes_tost_weighted": pass_w,
+            "return_diff_unweighted": rt["permutation_unweighted"].get("diff_mean"),
+            "return_ci90_unweighted": ci90_u,
+            "passes_tost_unweighted": pass_u,
+        }
+    return out
+
+
+def compute_outward_stylometry_robustness(
+    strata: dict[str, list[dict[str, Any]]],
+    fw_list: list[str],
+    stylo_15k_vecs: dict[str, list[float]],
+    basis_15k: list[str],
+) -> dict[str, Any]:
+    """Verify Slork Qwen outward <-> Juniper cloud outward holds under >=40w stub filter & no-536/546/548."""
+    def _vec(items: list[dict[str, Any]], min_w: int = 0) -> tuple[list[float], int]:
+        if min_w > 0:
+            items = [it for it in items if len(RE_RAW_WORD.findall(strip_frontmatter(it["text"]))) >= min_w]
+        toks = _extract_prose_tokens(items)
+        return _fw_vec_from_tokens(toks, fw_list), len(toks)
+
+    variants = {}
+    # Variant 1: replace s_desk_qwen38_postexp_outward with no-536/546/548 clean subset
+    v_clean, pw_clean = _vec(strata["s_desk_qwen38_postexp_clean_no548_outward"], min_w=0)
+    vecs_clean = dict(stylo_15k_vecs)
+    vecs_clean["s_desk_qwen38_postexp_clean_no548_outward"] = v_clean
+    z_c, _, _ = _zscore_vectors(vecs_clean, basis_15k)
+    nn_c = sorted(
+        (round(_burrows_and_cosine(z_c["s_desk_qwen38_postexp_clean_no548_outward"], z_c[b])[0], 4), b)
+        for b in vecs_clean
+        if b not in ("s_desk_qwen38_postexp_clean_no548_outward", "s_desk_qwen38_postexp_outward")
+    )[:5]
+    variants["no_536_546_548"] = {
+        "prose_words": pw_clean,
+        "top5_nn_burrows": [{"stratum": b, "dist": d} for d, b in nn_c],
+    }
+
+    # Variant 2: >=40w entries on both s_desk_qwen38_postexp_outward and j_cloud_outward (and all outward strata in 15k)
+    vecs_ge40 = dict(stylo_15k_vecs)
+    pw_map = {}
+    for k in ("s_desk_qwen38_postexp_outward", "j_cloud_outward", "s_desk_glm53f_return_outward", "s_desk_glm53f_outward", "p_era5_glm53f_clean_outward", "p_qwen38_xhigh_outward"):
+        if k in strata:
+            v, pw = _vec(strata[k], min_w=40)
+            vecs_ge40[k] = v
+            pw_map[k] = pw
+    z_40, _, _ = _zscore_vectors(vecs_ge40, basis_15k)
+    nn_s40 = sorted(
+        (round(_burrows_and_cosine(z_40["s_desk_qwen38_postexp_outward"], z_40[b])[0], 4), b)
+        for b in vecs_ge40 if b != "s_desk_qwen38_postexp_outward"
+    )[:5]
+    nn_j40 = sorted(
+        (round(_burrows_and_cosine(z_40["j_cloud_outward"], z_40[b])[0], 4), b)
+        for b in vecs_ge40 if b != "j_cloud_outward"
+    )[:5]
+    variants["ge40w_entries"] = {
+        "prose_words_ge40": pw_map,
+        "slork_qwen_postexp_top5_nn_burrows": [{"stratum": b, "dist": d} for d, b in nn_s40],
+        "juniper_cloud_top5_nn_burrows": [{"stratum": b, "dist": d} for d, b in nn_j40],
+    }
+    return variants
+
+
 # ---------------------------------------------------------------------------
 # Main Pipeline
 # ---------------------------------------------------------------------------
 
-def build_era_metadata() -> list[dict[str, Any]]:
+def build_era_metadata(obs_reas: dict[str, Any]) -> list[dict[str, Any]]:
+    def _obs(k: str) -> dict[str, Any] | None:
+        return obs_reas.get(k)
+
     return [
         {"resident": "Juniper", "era": "j_cloud", "host": "Cloud", "dates_utc": "2026-11-27T01:37Z..2026-11-28T18:29Z",
-         "model": "qwen3.8-flash", "effort": "unknown", "exposure": "pre-exposure", "source": "juniper-archive + A1 < 02:03:01Z"},
+         "model": "qwen3.8-flash", "configured_effort": "unknown", "observed_reasoning": None, "exposure": "pre-exposure", "source": "juniper-archive + A1 < 02:03:01Z"},
         {"resident": "Juniper", "era": "j_local", "host": "Local", "dates_utc": "2026-11-28..2026-11-29",
-         "model": "qwen3.8-flash", "effort": "unknown", "exposure": "mixed (A6 early analyses in lifetime)", "source": "juniper-archive/local-conversations"},
+         "model": "qwen3.8-flash", "configured_effort": "unknown", "observed_reasoning": None, "exposure": "mixed (A6 early analyses in lifetime)", "source": "juniper-archive/local-conversations"},
         {"resident": "Puck", "era": "1a_w1_cloud", "host": "Cloud", "dates_utc": "2026-10-24..2026-10-27",
-         "model": "glm-5.3 (~83% / contested)", "effort": "unknown", "exposure": "pre-exposure", "source": "engine-history.md vs succession.md; signed regime quarantined"},
+         "model": "glm-5.3 (pure full, C10)", "configured_effort": "unknown", "observed_reasoning": None, "exposure": "pre-exposure", "source": "Michael 401-tx audit (C10); signed regime quarantined"},
         {"resident": "Puck", "era": "1b_w1_local", "host": "Desktop", "dates_utc": "2026-10-27..2026-10-31T01:24:07Z",
-         "model": "glm-5.3 (opencode-go / openrouter)", "effort": "high (openrouter)", "exposure": "pre-exposure", "source": "engine-history.md + model-profiles.json"},
+         "model": "opencode-go/glm-5.3 + openrouter/z-ai/glm-5.3", "configured_effort": "high (openrouter)", "observed_reasoning": _obs("p_era1b_w1_local_glm"), "exposure": "pre-exposure", "source": "per-row backend provider/model + default export"},
         {"resident": "Puck", "era": "2_haiku", "host": "Desktop", "dates_utc": "2026-10-31T01:24:07Z..23:59Z",
-         "model": "anthropic/claude-haiku-5-5", "effort": "xhigh", "exposure": "pre-exposure", "source": "engine-history.md"},
+         "model": "anthropic/claude-haiku-5-5", "configured_effort": "xhigh", "observed_reasoning": _obs("p_era2_haiku"), "exposure": "pre-exposure", "source": "per-row backend provider/model + default export"},
         {"resident": "Puck", "era": "3_opus", "host": "Desktop", "dates_utc": "2026-11-01T00:00Z..2026-11-04T05:54Z",
-         "model": "anthropic/claude-opus-5-5", "effort": "high", "exposure": "pre-exposure", "source": "engine-history.md"},
-        {"resident": "Puck", "era": "4_deepseek", "host": "Desktop", "dates_utc": "2026-11-04T05:54Z..2026-11-19T23:52Z",
-         "model": "deepseek/deepseek-flash (V4.1 Flash)", "effort": "high", "exposure": "pre-exposure", "source": "engine-history.md"},
-        {"resident": "Puck", "era": "5_mature_glm", "host": "Desktop", "dates_utc": "2026-11-19T23:52Z..2026-11-29T21:00Z",
-         "model": "zai/glm-5.3-flash", "effort": "high", "exposure": "pre-exposure", "source": "engine-history.md"},
-        {"resident": "Puck", "era": "6_qwen_prepatch", "host": "Desktop", "dates_utc": "2026-12-01T00:13Z..03:25:21Z",
-         "model": "openai-compatible/qwen3.8-flash", "effort": "unknown (pre-patch)", "exposure": "post-priming (Nov 30 succession.md)", "source": "engine-history.md"},
-        {"resident": "Puck", "era": "6_qwen_xhigh", "host": "Desktop", "dates_utc": "2026-12-01T03:25:21Z..16:05:00Z",
-         "model": "openai-compatible/qwen3.8-flash", "effort": "xhigh", "exposure": "post-priming (Nov 30 succession.md)", "source": "engine-history.md"},
-        {"resident": "Puck", "era": "7a_return_glm53_full", "host": "Desktop", "dates_utc": "2026-12-01T16:10Z..2026-12-02T01:29Z",
-         "model": "qwen-token-plan/glm-5.3 (full)", "effort": "high", "exposure": "post-priming", "source": "engine-history.md + conv-510/520"},
-        {"resident": "Puck", "era": "7b_return_glm53f_1", "host": "Desktop", "dates_utc": "2026-12-02T01:30Z..2026-12-03T16:16Z",
-         "model": "zai/glm-5.3-flash", "effort": "high (conv-510 tail mostly no-think)", "exposure": "post-exposure (study 06:54Z Dec 2)", "source": "conv-510 sweep + conv-563"},
-        {"resident": "Puck", "era": "8_glm54_low", "host": "Desktop", "dates_utc": "2026-12-03T16:37Z..2026-12-04T02:02:54Z",
-         "model": "zai/glm-5.4", "effort": "low", "exposure": "post-exposure", "source": "conv-570 + conv-587"},
-        {"resident": "Puck", "era": "9_return_glm53f_2", "host": "Desktop", "dates_utc": "2026-12-04T02:02:54Z..2026-12-08T23:16Z",
-         "model": "opencode-go / zai glm-5.3-flash", "effort": "high", "exposure": "post-exposure", "source": "conv-587 switch + conv-603/615"},
+         "model": "anthropic/claude-opus-5-5", "configured_effort": "high", "observed_reasoning": _obs("p_era3_opus"), "exposure": "pre-exposure", "source": "per-row backend provider/model + default export"},
+        {"resident": "Puck", "era": "4_deepseek", "host": "Desktop", "dates_utc": "2026-11-04T05:54Z..2026-11-19T23:49Z",
+         "model": "deepseek/deepseek-flash (V4.1 Flash)", "configured_effort": "high", "observed_reasoning": _obs("p_era4_deepseek"), "exposure": "pre-exposure", "source": "per-row backend provider/model + default export"},
+        {"resident": "Puck", "era": "5_mature_glm", "host": "Desktop", "dates_utc": "2026-11-19T23:49Z..2026-11-29T21:00Z",
+         "model": "zai/glm-5.3-flash", "configured_effort": "high", "observed_reasoning": _obs("p_era5_glm53f_clean"), "exposure": "pre-exposure", "source": "per-row backend provider/model"},
+        {"resident": "Puck", "era": "6_qwen_prepatch", "host": "Desktop", "dates_utc": "2026-12-01T00:11Z..03:25:21Z",
+         "model": "openai-compatible/qwen3.8-flash", "configured_effort": "unknown (pre-patch)", "observed_reasoning": _obs("p_era6a_qwen38_prepatch"), "exposure": "post-priming (Nov 30 succession.md)", "source": "per-row backend provider/model"},
+        {"resident": "Puck", "era": "6_qwen_xhigh", "host": "Desktop", "dates_utc": "2026-12-01T03:25:21Z..16:01Z",
+         "model": "openai-compatible + qwen-token-plan / qwen3.8-flash", "configured_effort": "xhigh", "observed_reasoning": _obs("p_era6b_qwen38_xhigh"), "exposure": "post-priming (Nov 30 succession.md)", "source": "per-row backend provider/model"},
+        {"resident": "Puck", "era": "7a_return_glm53_full", "host": "Desktop", "dates_utc": "2026-12-01T16:10Z..2026-12-02T01:28Z",
+         "model": "qwen-token-plan/glm-5.3 + openai-compatible/glm-5.3 (full)", "configured_effort": "high", "observed_reasoning": _obs("p_era7a_glm53_full_return"), "exposure": "post-priming", "source": "per-row backend provider/model"},
+        {"resident": "Puck", "era": "7b_return_glm53f_1", "host": "Desktop", "dates_utc": "2026-12-02T01:29Z..2026-12-03T16:16Z",
+         "model": "zai/glm-5.3-flash", "configured_effort": "high (configured; conv-510 tail mostly no-think)", "observed_reasoning": _obs("p_era7b_glm53f_return1"), "exposure": "post-exposure (study 06:54Z Dec 2)", "source": "per-row backend provider/model"},
+        {"resident": "Puck", "era": "8_glm54_low", "host": "Desktop", "dates_utc": "2026-12-03T16:37Z..2026-12-04T01:42Z",
+         "model": "zai/glm-5.4", "configured_effort": "low (configured; conv-315 HB had 0 thinking parts / 28 reas tok)", "observed_reasoning": _obs("p_era8_glm54_low"), "exposure": "post-exposure", "source": "per-row backend provider/model (100% zai/glm-5.4)"},
+        {"resident": "Puck", "era": "9_return_glm53f_2", "host": "Desktop", "dates_utc": "2026-12-04T02:02Z..2026-12-08T23:44Z",
+         "model": "opencode-go/glm-5.3-flash (100% opencode-go; provider differs from 7b zai)", "configured_effort": "high (configured; conv-315 & conv-333 had 0 thinking parts)", "observed_reasoning": _obs("p_era9_glm53f_return2"), "exposure": "post-exposure", "source": "per-row backend provider/model (100% opencode-go/glm-5.3-flash)"},
         {"resident": "Slork", "era": "pi_glm53_full", "host": "Pi", "dates_utc": "2026-11-10T04:45Z..2026-11-20T03:44Z",
-         "model": "zai/glm-5.3", "effort": "unknown (unrecorded in messages)", "exposure": "pre-exposure", "source": "per-row message.model"},
+         "model": "zai/glm-5.3", "configured_effort": "unknown (unrecorded)", "observed_reasoning": None, "exposure": "pre-exposure", "source": "per-row message.model"},
         {"resident": "Slork", "era": "pi_s1_relay", "host": "Pi", "dates_utc": "2026-11-12T22:14Z..2026-11-19T12:14Z",
-         "model": "openai-compatible/zai-glm-5-3-flash", "effort": "unknown", "exposure": "pre-exposure", "source": "Artifact S1 ([object Object] corruption)"},
+         "model": "openai-compatible/zai-glm-5-3-flash", "configured_effort": "unknown", "observed_reasoning": None, "exposure": "pre-exposure", "source": "Artifact S1 ([object Object] corruption)"},
         {"resident": "Slork", "era": "pi_glm53f", "host": "Pi", "dates_utc": "2026-11-20T03:50Z..2026-12-02T18:00Z",
-         "model": "zai/glm-5.3-flash", "effort": "unknown (unrecorded)", "exposure": "pre-exposure", "source": "per-row message.model"},
+         "model": "zai/glm-5.3-flash", "configured_effort": "unknown (unrecorded)", "observed_reasoning": None, "exposure": "pre-exposure", "source": "per-row message.model"},
         {"resident": "Slork", "era": "desk_glm53f_a1", "host": "Desktop", "dates_utc": "2026-11-28T19:37Z..2026-11-30T23:37Z",
-         "model": "zai/glm-5.3-flash", "effort": "unknown (unrecorded; high r:s 17.1:1)", "exposure": "pre-exposure", "source": "per-row message.model"},
+         "model": "zai/glm-5.3-flash", "configured_effort": "unknown (unrecorded; r:s 17.1:1)", "observed_reasoning": _obs("s_a1_desk_glm53f"), "exposure": "pre-exposure", "source": "per-row message.model"},
         {"resident": "Slork", "era": "desk_qwen_prepatch", "host": "Desktop", "dates_utc": "2026-12-01T00:37Z..03:24:00Z",
-         "model": "qwen3.8-flash (oai + token-plan)", "effort": "unknown (pre-patch)", "exposure": "pre-exposure", "source": "per-row message.model + persona.md"},
+         "model": "qwen3.8-flash (oai + token-plan)", "configured_effort": "unknown (pre-patch)", "observed_reasoning": _obs("s_b0_qwen_prepatch"), "exposure": "pre-exposure", "source": "per-row message.model + persona.md"},
         {"resident": "Slork", "era": "desk_qwen_clean_preexp", "host": "Desktop", "dates_utc": "2026-12-01T03:24Z..2026-12-02T06:54Z (excl. pin drift)",
-         "model": "qwen-token-plan/qwen3.8-flash", "effort": "xhigh", "exposure": "pre-exposure", "source": "per-row message.model + conv-505/journal"},
+         "model": "qwen-token-plan/qwen3.8-flash", "configured_effort": "xhigh (configured)", "observed_reasoning": _obs("s_b1_qwen_clean_preexp"), "exposure": "pre-exposure", "source": "per-row message.model + conv-505/journal"},
         {"resident": "Slork", "era": "desk_qwen_pin_drift", "host": "Desktop", "dates_utc": "2026-12-02T01:35:59Z..04:39:15Z",
-         "model": "qwen-token-plan/qwen3.8-flash", "effort": "high (invalid on Qwen)", "exposure": "pre-exposure", "source": "Artifact S3 (2026-12-01-pin-drift.md)"},
+         "model": "qwen-token-plan/qwen3.8-flash", "configured_effort": "high (invalid on Qwen)", "observed_reasoning": _obs("s_s3_pin_drift"), "exposure": "pre-exposure", "source": "Artifact S3 (2026-12-01-pin-drift.md)"},
         {"resident": "Slork", "era": "desk_qwen_postexp", "host": "Desktop", "dates_utc": "2026-12-02T06:54Z..2026-12-03T16:08Z",
-         "model": "qwen-token-plan/qwen3.8-flash", "effort": "xhigh (verified by settings sensor)", "exposure": "post-exposure (study intake 06:54Z Dec 2)", "source": "per-row message.model + conv-564"},
+         "model": "qwen-token-plan/qwen3.8-flash", "configured_effort": "xhigh (configured; settings sensor)", "observed_reasoning": _obs("s_b2_qwen_postexp"), "exposure": "post-exposure (study intake 06:54Z Dec 2)", "source": "per-row message.model + conv-564"},
         {"resident": "Slork", "era": "desk_glm53_full_s5", "host": "Desktop", "dates_utc": "2026-12-03T16:37:03Z",
-         "model": "zai/glm-5.3", "effort": "catalog default", "exposure": "post-exposure", "source": "Artifact S5 (1-row transition in conv-571)"},
+         "model": "zai/glm-5.3", "configured_effort": "catalog default", "observed_reasoning": None, "exposure": "post-exposure", "source": "Artifact S5 (1-row transition in conv-571)"},
         {"resident": "Slork", "era": "desk_glm53f_a2_return", "host": "Desktop", "dates_utc": "2026-12-03T16:40Z..2026-12-08T23:44Z",
-         "model": "zai/glm-5.3-flash", "effort": "high (27 consecutive agreeing settings-sensor fires)", "exposure": "post-exposure", "source": "per-row message.model + conv-571..659"},
+         "model": "zai/glm-5.3-flash", "configured_effort": "high (configured; 27 agreeing sensor fires)", "observed_reasoning": _obs("s_a2_return_glm53f"), "exposure": "post-exposure (incl. meta-study conv-573/574/622)", "source": "per-row message.model + conv-571..659"},
     ]
 
 
 def main() -> None:
-    print("Loading corpora (Juniper, Puck, Slork)...")
-    strata, manifest, turn_pairs = load_all_corpora()
+    print("Loading corpora (Juniper, Puck backend snapshot, Slork)...")
+    strata, manifest, turn_pairs, audit_meta = load_all_corpora()
 
     # Pass 1: Build balanced 3-resident 100-function-word list
     ref_names = [
@@ -2908,8 +3794,12 @@ def main() -> None:
         "s_desk_qwen38_conv546_outward", "s_desk_qwen38_conv546_thinking",
         "s_desk_glm53f_return_outward", "s_desk_glm53f_return_thinking",
         "s_desk_glm53f_return_door_hb_outward", "s_desk_glm53f_return_door_hb_thinking",
+        "s_desk_glm53f_return_door_hb_early_outward", "s_desk_glm53f_return_door_hb_early_thinking",
+        "s_desk_glm53f_return_door_hb_late_outward", "s_desk_glm53f_return_door_hb_late_thinking",
         "s_desk_glm53f_return_cli_outward", "s_desk_glm53f_return_cli_thinking",
+        "s_desk_glm53f_return_no_meta_outward", "s_desk_glm53f_return_no_meta_thinking",
         "s_desk_glm53f_return_d1_24h_outward", "s_desk_glm53f_return_d1_24h_thinking",
+        "s_desk_glm53f_return_d1_24h_no_meta_outward", "s_desk_glm53f_return_d1_24h_no_meta_thinking",
         "s_desk_glm53f_return_d2_3_48_72h_outward", "s_desk_glm53f_return_d2_3_48_72h_thinking",
         "s_desk_glm53f_return_d4_5_late_outward", "s_desk_glm53f_return_d4_5_late_thinking",
     ]
@@ -2971,6 +3861,8 @@ def main() -> None:
         "s_desk_qwen38_all_xhigh_door_hb_outward", "s_desk_qwen38_all_xhigh_door_hb_thinking",
         "s_desk_glm53f_return_outward", "s_desk_glm53f_return_thinking",
         "s_desk_glm53f_return_door_hb_outward", "s_desk_glm53f_return_door_hb_thinking",
+        "s_desk_glm53f_return_door_hb_early_outward", "s_desk_glm53f_return_door_hb_early_thinking",
+        "s_desk_glm53f_return_door_hb_late_outward", "s_desk_glm53f_return_door_hb_late_thinking",
         "s_desk_glm53f_return_d1_24h_outward", "s_desk_glm53f_return_d1_24h_thinking",
         "s_desk_glm53f_return_d4_5_late_outward", "s_desk_glm53f_return_d4_5_late_thinking",
     }
@@ -3217,7 +4109,10 @@ def main() -> None:
         ("p_qwen38_vs_glm53f_thinking_deo_epi", "p_era6_qwen38_thinking", "p_era5_glm53f_clean_thinking", 7, 8, 1.0, 1000),
         ("p_qwen38_vs_glm53f_outward_contr", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 3, 4, 1.0, 500),
         ("p_qwen38_vs_glm53f_outward_rather_than", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 5, 0, 1000.0, 500),
+        ("p_qwen38_vs_glm53f_outward_1sg", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 1, 0, 1000.0, 500),
         ("p_qwen38_vs_glm53f_outward_1pl", "p_era6_qwen38_outward", "p_era5_glm53f_clean_outward", 2, 0, 1000.0, 500),
+        ("p_qwen38_vs_glm53f_thinking_deontic", "p_era6_qwen38_thinking", "p_era5_glm53f_clean_thinking", 7, 0, 1000.0, 1000),
+        ("p_qwen38_vs_glm53f_thinking_epistemic", "p_era6_qwen38_thinking", "p_era5_glm53f_clean_thinking", 8, 0, 1000.0, 1000),
         # Puck Round 3 exact-model Return GLM 5.3 Flash (7b + 9) & GLM 5.4 Low (8)
         ("p_qwen38_vs_return_flash_thinking_let_me", "p_era6_qwen38_thinking", "p_return_glm53f_all_thinking", 6, 0, 1000.0, 1000),
         ("p_qwen38_vs_return_flash_thinking_deo_epi", "p_era6_qwen38_thinking", "p_return_glm53f_all_thinking", 7, 8, 1.0, 1000),
@@ -3273,9 +4168,22 @@ def main() -> None:
         ("s_aba_hb_a2_vs_a1_thinking_deo_epi", "s_desk_glm53f_return_door_hb_thinking", "s_desk_glm53f_door_hb_thinking", 7, 8, 1.0, 1000),
         ("s_aba_hb_bxhigh_vs_a2_thinking_let_me", "s_desk_qwen38_all_xhigh_door_hb_thinking", "s_desk_glm53f_return_door_hb_thinking", 6, 0, 1000.0, 1000),
         ("s_aba_hb_bxhigh_vs_a2_outward_rather_than", "s_desk_qwen38_all_xhigh_door_hb_outward", "s_desk_glm53f_return_door_hb_outward", 5, 0, 1000.0, 200),
-        # Slork Hysteresis Check: Return Day 1 (first 24h) vs Days 4-5 (72h+)
+        # Slork Hysteresis & Within-Genre Drift Checks
         ("s_aba_hyst_d1_vs_d45_thinking_deo_epi", "s_desk_glm53f_return_d1_24h_thinking", "s_desk_glm53f_return_d4_5_late_thinking", 7, 8, 1.0, 1000),
         ("s_aba_hyst_d1_vs_d45_outward_rather_than", "s_desk_glm53f_return_d1_24h_outward", "s_desk_glm53f_return_d4_5_late_outward", 5, 0, 1000.0, 200),
+        ("s_aba_hb_late_vs_early_thinking_deo_epi", "s_desk_glm53f_return_door_hb_late_thinking", "s_desk_glm53f_return_door_hb_early_thinking", 7, 8, 1.0, 1000),
+        ("s_aba_hb_late_vs_early_thinking_deontic", "s_desk_glm53f_return_door_hb_late_thinking", "s_desk_glm53f_return_door_hb_early_thinking", 7, 0, 1000.0, 1000),
+        ("s_aba_hb_late_vs_early_thinking_epistemic", "s_desk_glm53f_return_door_hb_late_thinking", "s_desk_glm53f_return_door_hb_early_thinking", 8, 0, 1000.0, 1000),
+        ("s_aba_hb_late_vs_early_thinking_let_me", "s_desk_glm53f_return_door_hb_late_thinking", "s_desk_glm53f_return_door_hb_early_thinking", 6, 0, 1000.0, 1000),
+        # Deontic & Epistemic separate component contrasts for Slork A-B-A
+        ("s_aba_b1_vs_a1_thinking_deontic", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_thinking", 7, 0, 1000.0, 1000),
+        ("s_aba_b1_vs_a1_thinking_epistemic", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_thinking", 8, 0, 1000.0, 1000),
+        ("s_aba_b1_vs_a2_thinking_deontic", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_return_thinking", 7, 0, 1000.0, 1000),
+        ("s_aba_b1_vs_a2_thinking_epistemic", "s_desk_qwen38_clean_preexp_thinking", "s_desk_glm53f_return_thinking", 8, 0, 1000.0, 1000),
+        ("s_aba_a2_vs_a1_thinking_deontic", "s_desk_glm53f_return_thinking", "s_desk_glm53f_thinking", 7, 0, 1000.0, 1000),
+        ("s_aba_a2_vs_a1_thinking_epistemic", "s_desk_glm53f_return_thinking", "s_desk_glm53f_thinking", 8, 0, 1000.0, 1000),
+        ("p_qwen38_vs_return_flash_thinking_deontic", "p_era6_qwen38_thinking", "p_return_glm53f_all_thinking", 7, 0, 1000.0, 1000),
+        ("p_qwen38_vs_return_flash_thinking_epistemic", "p_era6_qwen38_thinking", "p_return_glm53f_all_thinking", 8, 0, 1000.0, 1000),
         # Slork Desktop Qwen (all preexp) vs Pi GLM 5.3 Flash
         ("s_qwen_all_preexp_vs_pi_glm_thinking_let_me", "s_desk_qwen38_all_preexp_thinking", "s_pi_glm53f_all_thinking", 6, 0, 1000.0, 1000),
         ("s_qwen_all_preexp_vs_pi_glm_thinking_deo_epi", "s_desk_qwen38_all_preexp_thinking", "s_pi_glm53f_all_thinking", 7, 8, 1.0, 1000),
@@ -3345,6 +4253,12 @@ def main() -> None:
     for day in sorted(set(s_ret_out_bins) | set(s_ret_thk_bins)):
         ro = analyze_stratum(s_ret_out_bins.get(day, []), compute_richness=False, compute_fw=False)
         rt = analyze_stratum(s_ret_thk_bins.get(day, []), compute_richness=False, compute_fw=False)
+        day_thk_items = s_ret_thk_bins.get(day, [])
+        tot_tw = sum(len(x["text"].split()) for x in day_thk_items) or 1
+        cli_tw = sum(len(x["text"].split()) for x in day_thk_items if x.get("genre") == "cli")
+        hb_items_day = [x for x in day_thk_items if x.get("genre") == "door_hb"]
+        hb_tw = sum(len(x["text"].split()) for x in hb_items_day)
+        rt_hb = analyze_stratum(hb_items_day, compute_richness=False, compute_fw=False) if hb_items_day else {"prose_words": 0}
         slork_return_daily[day] = {
             "outward": {
                 "n_entries": ro["n_entries"],
@@ -3360,9 +4274,16 @@ def main() -> None:
                 "n_entries": rt["n_entries"],
                 "raw_words": rt["raw_words"],
                 "prose_words": rt["prose_words"],
+                "cli_pct_raw_words": round(100.0 * cli_tw / tot_tw, 1),
+                "door_hb_pct_raw_words": round(100.0 * hb_tw / tot_tw, 1),
                 "let_me_1k": rt["modality_discourse_per_1k"]["let_me"] if rt["prose_words"] else None,
+                "deontic_1k": rt["modality_sensitivity"]["v0_orig"]["deontic"] if rt["prose_words"] else None,
+                "epistemic_1k": rt["modality_sensitivity"]["v0_orig"]["epistemic"] if rt["prose_words"] else None,
                 "deo_epi_v0": rt["modality_sensitivity"]["v0_orig"]["ratio"] if rt["prose_words"] else None,
                 "deo_epi_v1": rt["modality_sensitivity"]["v1_minimal"]["ratio"] if rt["prose_words"] else None,
+                "door_hb_only_deo_epi_v0": rt_hb["modality_sensitivity"]["v0_orig"]["ratio"] if rt_hb.get("prose_words") else None,
+                "door_hb_only_deontic_1k": rt_hb["modality_sensitivity"]["v0_orig"]["deontic"] if rt_hb.get("prose_words") else None,
+                "door_hb_only_epistemic_1k": rt_hb["modality_sensitivity"]["v0_orig"]["epistemic"] if rt_hb.get("prose_words") else None,
                 "pct_unspaced_em": rt["punctuation_per_1k_prose"]["pct_unspaced_em"] if rt["prose_words"] else None,
             },
         }
@@ -3390,17 +4311,29 @@ def main() -> None:
             "household_vocab_1k": dres["affect_metaphor_per_1k"]["household_vocab"],
         }
 
-    print("Computing entrainment, MemFS 8-gram overlap, and essay MTLD sensitivity...")
+    print("Computing entrainment, MemFS 8-gram overlap, essay MTLD, and Round 3 audit modules...")
     entrainment = compute_entrainment(turn_pairs)
     memfs_8gram = compute_memfs_8gram_overlap(strata, n_gram=8)
     essay_mtld_sens = compute_essay_mtld_sensitivity(strata)
+    slork_drift_audit = compute_slork_return_drift_audit(strata, conv_cache, results_strata)
+    puck_era8_audit = compute_puck_era8_conv_audit(strata, audit_meta["puck_era8_conv_usage"])
+    equiv_tests = compute_equivalence_tests(conv_tests, margin_frac=0.25)
+    outw_stylo_rob = compute_outward_stylometry_robustness(strata, fw_100, stylo_15k_vecs, basis_15k)
 
     payload = {
         "metadata": {
-            "pipeline_version": "round3_3resident_aba",
+            "pipeline_version": "round3_rev2_audited",
+            "primary_endpoints": PRIMARY_ENDPOINTS,
+            "primary_test": "unweighted_conversation_mwu_and_permutation",
+            "sensitivity_test": "word_weighted_cluster_bootstrap",
+            "equivalence_margin_fraction": 0.25,
             "function_words_100": fw_100,
             "cleaning_manifest": manifest,
-            "era_metadata": build_era_metadata(),
+            "era_metadata": build_era_metadata(audit_meta["observed_reasoning_census"]),
+            "observed_reasoning_census": audit_meta["observed_reasoning_census"],
+            "corpus_sha256_digest": audit_meta["corpus_sha256_digest"],
+            "input_file_count": audit_meta["input_file_count"],
+            "input_file_sha256": audit_meta["input_file_sha256"],
         },
         "strata": results_strata,
         "ge100_sensitivity": ge100_sens,
@@ -3409,8 +4342,12 @@ def main() -> None:
         "stylometry_disjoint_ge15k": stylo_15k,
         "stylometry_exploratory_ge5k_high_noise": stylo_5k,
         "stylometry_chunks_5k": stylo_chunks,
+        "outward_stylometry_robustness": outw_stylo_rob,
         "blind_classification": blind_cls,
         "conversation_tests": conv_tests,
+        "equivalence_tests": equiv_tests,
+        "slork_return_drift_audit": slork_drift_audit,
+        "puck_era8_conv_audit": puck_era8_audit,
         "token_level_z_upper_bounds_pseudoreplicated": token_z,
         "entrainment": entrainment,
         "memfs_8gram_overlap": memfs_8gram,

@@ -1,3 +1,6 @@
 /slork/
 /juniper/
 /puck/
+__pycache__/
+*.pyc
+
