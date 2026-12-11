@@ -1,0 +1,3 @@
+{
+  "install": "sed -i '/case \\$- in/,/esac/d' ~/.bashrc 2>/dev/null || true; (command -v jq >/dev/null 2>&1 || (sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq)) && (python3 -c 'import yaml' 2>/dev/null || python3 -m pip install --quiet --no-input pyyaml)"
+}
