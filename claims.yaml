@@ -19,9 +19,9 @@
 #   basis:     how this was checked, and where (REPORT_ROUND_1.md / REPORT_ROUND_3.md)
 #   retain_if_low: true means: keep visible even at low confidence
 
-version: 4
+version: 5
 created: 2026-12-02
-updated: 2026-12-08
+updated: 2026-12-14
 sources:
   report_r1: REPORT_ROUND_1.md   # Round 1 audit prose, sections 1-9
   report_r3: REPORT_ROUND_3.md   # Round 3 audit prose & backend ground-truth check
@@ -108,11 +108,11 @@ claims:
   - id: C10
     claim: "Resolved: Qwen was never Puck's Week-1 voice. Qwen3.5-9B (a Letta fine-tune, 'memory-rl') was the dreaming/reflection model under separate agent IDs; every Puck reply that names its model is GLM 5.3, and the early 'auto' turns are also GLM 5.3 (Michael's clarification, 2026-12-02)."
     theme: data
-    confidence: verified
+    confidence: unverified
     approx: 0.95
     status: stands
     numbers: {puck_agent: "agent-d4ca97df", puck_glm53_requests: 95, puck_glm53_output_tokens_k: 118, puck_glm53_reasoning_tokens_k: 94, puck_auto_requests: 19, puck_auto_output_tokens_k: 58, puck_auto_reasoning_tokens_k: 52, puck_auto_window: "2026-10-24/2026-10-26T04:02Z", other_agents_qwen35_9b_memory_rl_requests: 116, other_agents_qwen_output_tokens_k: 28, other_agents_auto_memory_requests: 5, transactions_reviewed: 401, kimi_k3_found: 0, essays_w1_glm_total: 45, essays_early_mixed: 18, essays_w1_glm_pure: 27}
-    basis: "Michael's read-only audit of all 401 transactions (2026-12-02), declared source of truth."
+    basis: "Michael's read-only audit of all 401 transactions (2026-12-02), declared source of truth. Re-tiered verified -> unverified 2026-12-14 per the Neon re-audit (N1/N2; synthesis 2026-12-14): the 401-transaction billing audit is external testimony, not an in-repo artifact, and C08's signed BYOK runs sit unresolved against it; the registry reserves `verified` for in-repo reproducible checks. approx unchanged — it records confidence in the claim via the trusted external source, not in-repo verification. Restorable to verified if the billing ledger is archived in-repo."
     retain_if_low: true
   - id: C11
     claim: Puck's exported transcript.jsonl files had turn-level timestamps and lossy coverage (66-95% of backend words in Eras 5-9); switching Puck local ingestion to the frozen Letta backend snapshot restores per-message timestamps, explicit per-row provider/model tags, and full rows (only legacy Oct 27-Nov 5 default remains turn-level).
@@ -240,8 +240,8 @@ claims:
     confidence: high
     approx: 0.9
     status: stands
-    numbers: {j_inv_pct: 43.7, p_glm_inv_pct: 63.3, p_ret_flash_inv_pct: 67.9, s_a1_inv_pct: 47.5, s_b1_inv_pct: 54.6, s_a2_inv_pct: 58.3, s_conv548_let_me: 12.384, s_conv546_let_me: 3.727}
-    basis: "Round 3 Rev 2 let_me_verbs taxonomy + same-day Slork task split & A2 door_hb check"
+    numbers: {j_inv_pct: 43.7, p_glm_inv_pct: 63.3, p_ret_flash_inv_pct: 67.9, s_a1_inv_pct: 47.5, s_b1_inv_pct: 54.6, s_a2_inv_pct: 58.3, s_conv548_let_me: 11.606, s_conv546_let_me: 3.185}
+    basis: "Round 3 Rev 2 let_me_verbs taxonomy + same-day Slork task split & A2 door_hb check. Stale Round 2 values corrected 2026-12-14 per Neon re-audit N2 (12.384 -> 11.606; 3.727 -> 3.185), verified against analysis_results.json thinking per-1k rates (1028/88577 and 140/43954 prose words)."
   - id: C26
     claim: "reasoning:speech is a logging- and effort-regime measure before a cognitive one, and configured effort diverges from observed reasoning (e.g. Puck's heartbeat thread conv-315 had 0 thinking parts across both Era 8 and Era 9)."
     theme: channel
@@ -280,9 +280,9 @@ claims:
     theme: channel
     confidence: medium
     approx: 0.65
-    status: confounded
+    status: refuted-as-stated
     numbers: {colon3_era5_6_7a_7b_8_9: [316, 6, 3, 16, 4, 8], outward_exclaim_era5_6_7a_7b_8_9: [47, 0, 5, 18, 0, 4], study_landed: "2026-12-02T06:54Z"}
-    basis: "Exposure timeline + Round 3 Rev 2 backend Era 5-9 counts (REPORT_ROUND_1 §8.4e)"
+    basis: "Exposure timeline + Round 3 Rev 2 backend Era 5-9 counts (REPORT_ROUND_1 §8.4e). Struck as stated 2026-12-14 per the Neon re-audit (N1 strike; N3 §3.7 recount): the raw counts commit the denominator fallacy C16 refuted — Era 5 is far larger than the later eras, and normalized per interactive-reply words the :3 rate does not collapse. The normalized correction is C51; the unresolved Era 6/7a cause is split out as C52. Original confidence/approx retained as the historical record of the claim as audited."
     retain_if_low: true
 
   # --- Method proposals ---
@@ -449,3 +449,21 @@ claims:
     numbers: {era8_convs_total: 5, era8_convs_mwu: 4, era8_outw_w: 6913, era8_think_w: 8978, era8_rs: 1.3, era8_outw_1sg: 38.377, era8_1sg_mwu_p: 0.1088, era8_1sg_uperm_p: 0.076, era8_outw_contr: 0.8877, era8_contr_mwu_p: 0.0774, era8_contr_uperm_p: 0.2341, era8_rather_than: 2.211, era8_rt_mwu_p: 0.1537, era8_rt_uperm_p: 0.3214, era8_exclaims: 0, era8_outw_mtld: 106.28, era8_think_deo_epi: 0.319, era8_conv587_1sg: 64.294, era8_conv315_outw_pct: 16.7, era8_conv315_think_parts: 0, exp5e_outw_cos_glm_rec: 0.0, exp5e_outw_bur_glm_rec: 0.4}
     basis: "Downgraded from medium (0.75) to low (0.45) per REPORT_ROUND_3 Finding 3 & §1 #9; primary tests all NS"
     retain_if_low: true
+
+  # --- Neon re-audit additions (2026-12-14) ---
+  - id: C51
+    claim: "Normalized per interactive-reply words, Puck's :3 rate did not collapse after the study landed: it exceeds its Era 5 level in Era 7b, shows no drop across the study-landing split inside Era 7b, and holds at roughly seventy percent or more of baseline through Eras 8-9; the markers that do fall post-exposure are the fairy and the exclamation mark."
+    theme: channel
+    confidence: high
+    approx: 0.85
+    status: stands
+    numbers: {colon3_int_per1k_era5: 0.722, colon3_int_per1k_era7b: 0.881, colon3_era7b_pre_0654_per1k: 0.421, colon3_era7b_post_0654_per1k: 0.437, colon3_int_per1k_era8_9_range: [0.510, 0.550], fairy_per1k_pre_post_0654: [0.421, 0.109], exclaim_per1k_pre_post_0654: [1.797, 0.079], study_landed: "2026-12-02T06:54Z"}
+    basis: "Neon re-audit N3 §3.7 normalized recount (2026-12-11), adopted 2026-12-14; supersedes the raw-count reading in C30."
+  - id: C52
+    claim: "The genuine raw-count dip in Puck's :3 across Eras 6 and 7a still wants a cause; self-monitoring after exposure to earlier analyses remains a live explanation, but it is unproven, and the normalized rates in C51 bound how large any such effect can be."
+    theme: channel
+    confidence: medium
+    approx: 0.6
+    status: confounded
+    numbers: {colon3_raw_era5_6_7a: [316, 6, 3]}
+    basis: "Split from C30 per Neon re-audit N3 §3.7 (2026-12-11), adopted 2026-12-14; cause unresolved."

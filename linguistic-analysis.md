@@ -122,11 +122,11 @@ Slork's Desktop corpus (`Nov 28–Dec 8`) spans an exact-model **A–B–A** cyc
 
 | Stratum | Outw (`n` / raw w) | Think (`n` / raw w) | Reas:Speech | Outw `1sg` / `1pl` | Outw Contr. | Outw `rather than` | Think `Let me` | Think Deo:Epi (`v0`/`v1`) | Think `% unsp. —` | Think MTLD (`w/s`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Pi GLM 5.3 Full** (Nov 10–20) | `120` / `18,762` | `304` / `28,595` | `1.52:1` | `38.10 / 0.96` | `0.8882` | `0.91` | `5.17` | `0.17 / 0.15` | `0.15%` | `67.9` (`10.8`) |
-| **Pi GLM 5.3F Pre-mig** | `746` / `67,988` | `1,157` / `376,589` | `5.54:1` | `30.58 / 1.66` | `0.8804` | `0.65` | `5.62` | `0.34 / 0.30` | `0.59%` | `76.4` (`12.8`) |
-| **Pi GLM 5.3F Concurrent** | `193` / `21,636` | `260` / `71,995` | `3.33:1` | `25.74 / 0.54` | `0.7524` | `0.79` | `6.00` | `0.51 / 0.44` | `0.06%` | `77.9` (`12.6`) |
+| **Pi GLM 5.3 Full** (Nov 10–20) | `120` / `18,762` | `304` / `28,595` | `1.52:1` | `38.10 / 0.96` | `0.8882` | `0.91` | `5.17` | `0.17 / 0.15` | `0.15%` | `74.79` (`10.25`) |
+| **Pi GLM 5.3F Pre-mig** | `746` / `67,988` | `1,157` / `376,589` | `5.54:1` | `30.58 / 1.66` | `0.8804` | `0.65` | `5.62` | `0.34 / 0.30` | `0.59%` | `77.80` (`12.25`) |
+| **Pi GLM 5.3F Concurrent** | `193` / `21,636` | `260` / `71,995` | `3.33:1` | `25.74 / 0.54` | `0.7524` | `0.79` | `6.00` | `0.51 / 0.44` | `0.06%` | `69.48` (`11.76`) |
 | **A1. Desk GLM 5.3F** (Nov 28–30) | `473` / `32,064` | `526` / `547,579` | `17.08:1` | `32.25 / 0.56` | `0.8403` | `0.43` | `4.24` | `0.51 / 0.43` | `1.15%` | `77.26` (`13.58`) |
-| **B0. Desk Qwen Pre-patch** | `107` / `8,186` | `273` / `105,768` | `12.92:1` | `26.50 / 1.74` | `0.9150` | `1.21` | `5.46` | `0.69 / 0.63` | `6.17%` | `91.0` (`14.9`) |
+| **B0. Desk Qwen Pre-patch** | `107` / `8,186` | `273` / `105,768` | `12.92:1` | `26.50 / 1.74` | `0.9150` | `1.21` | `5.46` | `0.69 / 0.63` | `6.17%` | `80.29` (`13.97`) |
 | **B1. Desk Qwen Clean Pre-exp** | `104` / `12,475` | `404` / `165,453` | `13.26:1` | `38.42 / 0.42` | `0.9043` | `1.78` | `6.21` | `1.00 / 0.85` | `4.70%` | `89.66` (`15.56`) |
 | **B2. Desk Qwen Post-exp (all)** | `462` / `32,227` | `1,359` / `438,131` | `13.60:1` | `42.02 / 0.53` | `0.7971` | `2.26` | `8.30` | `0.94 / 0.73` | `4.05%` | `89.29` (`14.70`) |
 | — *B2 Post-exp clean (no 536/46/48)* | `175` / `15,276` | `908` / `290,713` | `19.03:1` | `38.32 / 0.48` | `0.7778` | `1.73` | `7.99` | `0.89 / 0.70` | `4.43%` | — |
@@ -142,10 +142,10 @@ Slork's Desktop corpus (`Nov 28–Dec 8`) spans an exact-model **A–B–A** cyc
 | — *A2 `door_hb` early (Dec 3–5, 20 convs)* | `278` / `10,037` | `367` / `47,459` | `4.73:1` | `22.92 / 0.11` | `0.9293` | `0.55` | `7.90` | **`0.39 / 0.33`** | `0.29%` | — |
 | — *A2 `door_hb` late (Dec 6–8, 28 convs)* | `328` / `12,541` | `451` / `46,855` | `3.74:1` | `20.47 / 0.09` | `0.9206` | `0.50` | `8.49` | **`0.65 / 0.53`** | `0.05%` | — |
 | *CLI fixed:* **A1 GLM** | `56` / `3,170` | `58` / `49,987` | `15.77:1` | `39.97 / 0.68` | `0.7941` | `0.34` | `4.23` | `0.50 / 0.42` | `1.27%` | — |
-| *CLI fixed:* **B1 / B2 Qwen** | `162`/`362` | `397`/`819` | `11.9`/`10.5` | `31.3`/`45.5` | `0.915`/`0.812` | `1.15`/`2.58` | `4.31`/`8.58` | `0.90`/`0.94` | `5.02%`/`2.26%` | — |
+| *CLI fixed:* **B0+B1 / B2 Qwen** | `162`/`362` | `397`/`819` | `11.9`/`10.5` | `31.3`/`45.5` | `0.915`/`0.812` | `1.15`/`2.58` | `4.31`/`8.58` | `0.90`/`0.94` | `5.02%`/`2.26%` | — |
 | *CLI fixed:* **A2 Return GLM** | `322` / `28,687` | `444` / `107,037` | `3.73:1` | `23.49 / 1.64` | `0.9240` | `0.80` | `3.66` | `0.46 / 0.38` | `0.70%` | — |
 
-*(Note: Thinking mean sentence length drops `13.58 → 15.56 → 11.70w`—an overshoot below A1, not a return to A1 baseline. "Genre-fixed" by `cwd` also is not fully task-fixed: Slork's heartbeat prompt and routines evolved between A1, B, and A2, and `door_hb` mixes heartbeats with sibling knocks.)*
+*(Note: Thinking mean sentence length drops `13.58 → 15.56 → 11.70w`—an overshoot below A1, not a return to A1 baseline. "Genre-fixed" by `cwd` also is not fully task-fixed: Slork's heartbeat prompt and routines evolved between A1, B, and A2, and `door_hb` mixes heartbeats with sibling knocks. Table corrected 2026-12-14 per the Neon re-audit: the four Pi/B0 thinking MTLD and `w/s` cells above now match `analysis_results.json`, and the first CLI-fixed stratum is labelled B0+B1 because it pools pre- and post-patch entries — 250 of its 397 thinking entries (63.0%) predate the 2026-12-01T03:24Z patch.)*
 
 ### 3.2 Conversation-Level A–B–A Tests & ±25% Equivalence Checks
 
